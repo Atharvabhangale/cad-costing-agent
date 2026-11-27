@@ -1,11 +1,16 @@
 # Project Status
 
-Last updated: 2026-11-19 (4-axis index time charged per part; on 2026-11-16 the 4-axis indexer, bosses, wrapped fillets, turned work, multi-body parts, fewest-setup search)
+Last updated: 2026-11-27 (review fixes: re-applying no longer double-charges index lines, fewest index positions, turned grooves reached radially; 2026-11-19 index time per part; 2026-11-16 the 4-axis indexer and the setup-proposal fixes)
 
 `CHECKPOINT.md` is a point-in-time handoff written at the Step 30 pause and is not
 updated in place; this file is the step-by-step record.
 
 ## Current stage
+
+**Three defects found by a review of the setup-proposal work are fixed.** Applying a proposal
+again no longer charges an earlier index line and its setup a second time; an indexed setup's
+positions are now the fewest that reach its operations; and a turned groove is reached radially
+instead of being left unplaced. Details in *Review fixes to the setup proposal* below.
 
 **A 4-axis indexer's moves are timed per part.** Applying an indexer proposal adds an index line,
 timed as moves between positions x the time profile's index time, and charged per part like any
@@ -992,6 +997,66 @@ not SSO or OIDC and not production-grade**: no token expiry or rotation, no rate
 best-effort (non-transactional) audit write, no user-management UI (API only), and no
 simultaneous-request test of the approval sequence.
 
+### Review fixes to the setup proposal (2026-11-27)
+
+A code review of the six setup-proposal commits (`95a4deb..0f6c17d`) — one pass by the assistant,
+one by an independent reviewer that did not see it — found three defects, each reproduced by
+running it before it was fixed. The suite had passed throughout; none was covered by a test.
+
+1. **Applying again charged an earlier index line, and its setup, a second time.** The
+   `-INDEX` line has no feature, so a later proposal left it where it was, and its setup — never
+   empty while the line was in it — was never removed. Measured on the test ring at 10 off with
+   everything accepted: re-applying the identical indexer proposal took the plan from 2,514.17
+   to 2,744.17 (one setup more, +200.00; a second index line, +30.00); switching an indexer plan
+   back to the 3-axis mill left "Indexer indexed about Y" holding only its index line, still
+   charged. Now an index line goes with its setup's work. An apply that moves all of that work
+   out deletes the line (not as a rejection: nobody rejected it, so no correction is recorded)
+   and the then-empty setup is removed; one that moves part of it keeps the line for the work
+   still there but clears its accepted time, because the moves were counted for work that has
+   left (`stale_index_line_ids`); a setup the apply did not touch keeps its line as it was, and a
+   line the engineer rejected is never deleted. A later proposal lists the line as `index_line`
+   ("goes with its setup's work"), and the page says what the apply removed or left to check.
+2. **Index moves were over-counted.** Each feature's position was simply the first reachable
+   direction it listed. Two Ø6 holes along Y that −Y alone reaches were recorded at +Y and −Y — an
+   index line of 0.05 min a part where no index is needed; `block_with_top_and_side_holes` about Y
+   counted 3 positions where 2 reach every face. Positions are now their own fewest cover, the
+   same search as the setups (`_fewest`; `index_cover_method` says `fewest` or `greedy`), and each
+   placed operation names the position it is cut at and the access there — it could read
+   "head-on" while recorded at a flank direction. Now: the two holes, one position and no index
+   line; the block, 2 positions and 1 move; the test ring, 3 positions (`fewest`).
+3. **A turned groove was left unplaced.** The lathe rule cast rays only along the axis, where a
+   groove's bottom and walls always meet its other side. On a Ø30 shaft with a 6 mm groove, 3 of 7
+   turning operations were unplaced and confidence fell to low; applying left them in the
+   original setup — 3 setups where 2 chuckings do. A turned feature no end reaches is now checked
+   radially: from every sampled point a ray square to the spindle (the feature's own axis, or the
+   turned part's spindle for a face), the way a grooving tool plunges. If all leave the part it
+   is offered to both chuckings (`turned_radial`). A feature an end already reaches gets no radial
+   candidate, so the two end faces still need two chuckings. Now: 7 of 7 placed in 2 chuckings, at
+   medium.
+
+Nine new tests, each confirmed to fail against the code before the fix: re-applying, switching
+machines with all and with part of the work moving, an untouched setup, a rejected index line,
+the proposal's `index_line` status, the fewest positions (two holes; the block, with each
+operation's access checked at its own position), and the grooved shaft. Fixtures added:
+`ring_with_radial_windows_and_a_flat`, `block_with_two_holes_along_y`, `shaft_with_groove`.
+
+Live, on a scratch database with `illustrative-indexer-2026` published by its script: the cage
+of `Assembly.stp`, indexer about Z, applied twice — one index line (`cage/SETUP-005-INDEX`), the
+earlier one and its setups removed, and the same 2,898.33 at 10 off both times; then a 3-axis
+apply, which cannot reach the window walls, leaves that indexed setup and its line as they were.
+`model1_1.stp` (29 of 31) and `model2.stp` (22 of 22) propose exactly as before; the drawn cup on
+the indexer takes 2 positions (`fewest`). The cage still takes 36 positions: each window wall has
+one reachable radial direction and the two walls of a window differ by about 3°, so 36 is the
+fewest for the directions found — merging near-identical directions is still not done.
+
+Not changed: an internal groove (a radial ray meets the bore wall) stays unplaced with that
+reason — a boring bar's reach is not modelled.
+
+In the browser, the proposal card names the index position each operation is cut at (driven on
+the test ring: "cut by the tool's flank at (-0.866025, -0.5, 0)", no page errors), and after an
+apply the note says which earlier index lines were removed and which were kept to be checked.
+Full suite: **2997 passed, 8 skipped**.
+
 ### Index time on the 4-axis indexer (2026-11-19)
 
 Asked for "the index time in the setup estimate". Setup time here is charged once per batch and
@@ -1103,7 +1168,8 @@ The real-file trial's setup proposal left 4 of 31 operations unplaced on `model1
   the end of the part that faces the tool (a turned face's normal, a turned diameter either end of
   its axis, ray-checked), kind `lathe`. Facing both ends is two chuckings; a lathe and a mill never
   share a setup; a hole a lathe would drill from the tailstock is still proposed on the mill, and
-  the machine note says so.
+  the machine note says so. (A groove no end reaches was left unplaced by this rule; since
+  2026-11-27 it is checked radially — see *Review fixes to the setup proposal*.)
 - **Greedy is not minimal.** With the new candidates the greedy cover chose five setups on
   `model1_1.stp` where four reach everything. With at most 16 candidate directions every smaller
   combination is now tried and the fewest used (`cover_method: "fewest"`), ordered the greedy
@@ -2908,7 +2974,7 @@ a fault of the comparison. It is the kind of gap this feature exists to expose.
 
 ## What has NOT been done (explicitly out of scope so far)
 
-- Setup proposals for 5-axis or continuous 4-axis machines, merging near-identical index positions, a feature cut across two setups (a lug end wrapping past a half turn), tool-body or holder collision, and a hole drilled from the tailstock in a lathe chucking — the proposal leaves those operations where they are and says why
+- Setup proposals for 5-axis or continuous 4-axis machines, merging near-identical index positions, internal grooves reached by a boring bar, a feature cut across two setups (a lug end wrapping past a half turn), tool-body or holder collision, and a hole drilled from the tailstock in a lathe chucking — the proposal leaves those operations where they are and says why
 - Editing or deleting an existing rate set version — deliberately impossible; publish a new version instead
 - CAD file parsing for formats other than STL, STEP and IGES. **Native Creo `.prt`/`.asm`/`.drw` are recognized and refused with an explanation, not supported**: the formats are proprietary, the installed OpenCASCADE has no reader for them, and no reliable open-source parser exists. Parasolid, ACIS, JT and NX native are in the same position
 - Drawing information of any kind. No views, dimensions, tolerances or PMI are read from any format, STEP included

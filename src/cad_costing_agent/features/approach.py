@@ -47,7 +47,13 @@ above. Every candidate is read from the B-Rep, never assumed:
   the caller) — labelled `lathe`, never `primary` or `flank`. A turned
   cylinder is offered both directions along its axis and a turned face its
   outward normal; the direction is the end of the part that faces the tool,
-  away from the chuck, and the rays check that end is open.
+  away from the chuck, and the rays check that end is open. A turned feature
+  no end reaches — a groove's bottom and walls, a recess between shoulders — is
+  checked **radially** instead: from each sampled point a ray square to the
+  spindle, straight out from its axis, the way a grooving or parting tool
+  plunges. If every one leaves the part, the feature is offered to both
+  chuckings (either presents it to a radial tool); an internal groove's rays
+  meet the bore wall, and it stays unplaced with that reason.
 
 Features with no approach rule are reported with the reason rather than
 guessed at: a hole whose ends the recognizer could not classify, an enclosed
@@ -663,8 +669,117 @@ def _boss(model: _Shape, feature: Feature) -> FeatureApproach:
     return _finish(feature, "boss_axis_flank", candidates)
 
 
-def _turned(model: _Shape, feature: Feature) -> FeatureApproach:
-    """A turned feature: which end of the part must face the tool, away from the chuck."""
+def _radial_candidates(
+    model: _Shape, feature: Feature, spindle: tuple[tuple, tuple] | None
+) -> list[ApproachCandidate]:
+    """Both chuckings, if every ray square to the spindle from the feature leaves the part.
+
+    A grooving or parting tool plunges square to the spindle, so a turned
+    feature no end of the part reaches may still be reached radially, in
+    either chucking. The spindle is the feature's own axis for a cylinder;
+    for a face, the turned part's spindle when one is known and square to the
+    face, else the face normal through the face's centre. A point on the axis
+    has no radial direction and is counted as not evaluated.
+    """
+    if not feature.source_faces:
+        return []
+    first = model.describe(feature.source_faces[0])
+    if first["type"] == "cylinder":
+        centre, axis = first["location"], _unit(first["axis"])
+        faces = [i for i in feature.source_faces if model.describe(i)["type"] == "cylinder"]
+    elif first["type"] == "plane":
+        normal = _unit(first["normal"])
+        if spindle is not None and abs(abs(_dot(spindle[1], normal)) - 1.0) < 1e-6:
+            centre, axis = spindle
+        else:
+            centre, axis = model.face_centre(feature.source_faces[0]), normal
+        faces = feature.source_faces[:1]
+    else:
+        return []
+    origins, _ = _face_origins(model, faces)
+    if not origins:
+        return []
+    blocked = 0
+    unevaluated = 0
+    nearest: float | None = None
+    for origin in origins:
+        offset = _add(origin, centre, -1.0)
+        radial = _add(offset, axis, -_dot(offset, axis))
+        if math.sqrt(_dot(radial, radial)) < 1e-9:
+            unevaluated += 1
+            blocked += 1
+            continue
+        evaluated, hit = model.first_hit(origin, _unit(radial))
+        if not evaluated:
+            unevaluated += 1
+            blocked += 1
+            continue
+        if hit is not None:
+            blocked += 1
+            nearest = hit if nearest is None else min(nearest, hit)
+    cast = len(origins)
+    reachable = blocked == 0
+    if reachable:
+        detail = f"all {cast} ray(s) square to the spindle left the part"
+    else:
+        parts = []
+        hit_count = blocked - unevaluated
+        if hit_count:
+            parts.append(
+                f"{hit_count} of {cast} ray(s) square to the spindle hit material"
+                + (f", the nearest {nearest:.3f} mm away" if nearest is not None else "")
+            )
+        if unevaluated:
+            parts.append(f"{unevaluated} ray(s) could not be evaluated, so are counted as blocked")
+        detail = "; ".join(parts)
+    candidates = []
+    for direction in (axis, (-axis[0], -axis[1], -axis[2])):
+        key = direction_key(direction)
+        label = direction_label(key)
+        candidates.append(
+            ApproachCandidate(
+                direction=Point3D.of(*direction),
+                direction_key=key,
+                direction_label=label,
+                kind=LATHE,
+                basis=(
+                    "radial: a grooving or parting tool plunges square to the spindle, which the "
+                    "chucking with either end toward the tool presents — offered because no end "
+                    "of the part reaches it along the axis"
+                ),
+                origin=Point3D.of(*origins[0]),
+                rays_cast=cast,
+                rays_blocked=blocked,
+                nearest_hit_mm=None if nearest is None else round(nearest, 6),
+                reachable=reachable,
+                reason=(
+                    f"reachable radially in the chucking with {label} toward the tool: {detail}"
+                    if reachable
+                    else f"not reachable radially: {detail}"
+                ),
+            )
+        )
+    return candidates
+
+
+def _turned(
+    model: _Shape, feature: Feature, spindle: tuple[tuple, tuple] | None = None
+) -> FeatureApproach:
+    """A turned feature: which end of the part must face the tool, away from the chuck.
+
+    When no end reaches it along the axis, it is checked radially instead
+    (`_radial_candidates`), the way a grooving tool reaches a groove.
+    """
+    axial = _turned_axially(model, feature)
+    if axial.status != UNREACHABLE:
+        return axial
+    radial = _radial_candidates(model, feature, spindle)
+    if not radial:
+        return axial
+    return _finish(feature, "turned_radial", [*axial.candidates, *radial])
+
+
+def _turned_axially(model: _Shape, feature: Feature) -> FeatureApproach:
     first = model.describe(feature.source_faces[0]) if feature.source_faces else {"type": "other"}
     if first["type"] == "plane":
         normal = _unit(first["normal"])
@@ -888,11 +1003,22 @@ def approach_directions(
             per_body[feature.solid_index] = _Shape(shape, obstacle=solids[feature.solid_index])
         return per_body[feature.solid_index]
 
+    # The spindle of each body's turned work, from a turned cylinder's own axis,
+    # so a turned face's radial check runs square to the real spindle.
+    spindles: dict[int, tuple[tuple, tuple]] = {}
+    for feature in features:
+        if feature.feature_id in turned and feature.solid_index not in spindles:
+            for index in feature.source_faces:
+                info = model_for(feature).describe(index)
+                if info["type"] == "cylinder":
+                    spindles[feature.solid_index] = (info["location"], _unit(info["axis"]))
+                    break
+
     results: list[FeatureApproach] = []
     for feature in features:
         model = model_for(feature)
         if feature.feature_id in turned:
-            found = _turned(model, feature)
+            found = _turned(model, feature, spindles.get(feature.solid_index))
         elif feature.feature_type is FeatureType.CYLINDER:
             found = _boss(model, feature)
         else:

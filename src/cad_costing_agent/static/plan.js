@@ -1694,7 +1694,11 @@ function approachSetupItem(setup) {
         `<li><span class="mono">${escapeHtml(placed.operation_id)}</span>
           ${escapeHtml(placed.operation_name)}
           <span class="muted">— ${escapeHtml(placed.feature_ids.join(", "))},
-          ${placed.access === "flank" ? "cut by the tool's flank" : placed.access === "lathe" ? "turned" : "head-on"}</span></li>`
+          ${placed.access === "flank" ? "cut by the tool's flank" : placed.access === "lathe" ? "turned" : "head-on"}${
+            placed.index_positions && placed.index_positions.length
+              ? ` at ${escapeHtml(placed.index_positions.join(", "))}`
+              : ""
+          }</span></li>`
     )
     .join("");
   // The index line applying adds: the server's time and reason, shown as sent.
@@ -1827,6 +1831,15 @@ async function applyApproachProposal() {
     `${applied.moved_operation_ids.length} operation(s) moved` +
     (applied.removed_setup_ids.length ? `, ${applied.removed_setup_ids.join(", ")} left empty and removed` : "") +
     (applied.left_in_place.length ? `, ${applied.left_in_place.length} left where they were` : "") +
+    // An index line goes with its setup's work: the server says which it removed
+    // and which it kept with their accepted time cleared.
+    (applied.removed_operation_ids && applied.removed_operation_ids.length
+      ? `, earlier index line(s) ${applied.removed_operation_ids.join(", ")} removed with the work they indexed`
+      : "") +
+    (applied.stale_index_line_ids && applied.stale_index_line_ids.length
+      ? `; index line(s) ${applied.stale_index_line_ids.join(", ")} kept for the work still in their setup, ` +
+        "but their time is no longer accepted — check the moves and accept again or type a time"
+      : "") +
     `. ${applied.note}`;
   renderPlan();
 }

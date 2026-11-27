@@ -150,3 +150,47 @@ def ring_with_radial_windows() -> bytes:
         turn.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), math.radians(30.0 + 60.0 * k))
         ring = _cut(ring, BRepBuilderAPI_Transform(window, turn).Shape())
     return to_step(ring)
+
+
+# The ring above with a flat milled on its outside at 0°, between the windows at
+# 330° and 30°: the cylinder cut back to x = 19.5 over its whole height. The flat
+# faces +X, so a 3-axis mill reaches it along +X; on an indexer about Z it is
+# one more position-reachable face beside the window walls. Expected: an
+# indexer setup holding the walls and the flat, from which a later 3-axis
+# apply moves only the flat — the window walls stay, as the 3-axis mill cannot
+# reach them.
+def ring_with_radial_windows_and_a_flat() -> bytes:
+    import math
+
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf
+
+    ring = _cut(_cylinder(20.0, 30.0, (0.0, 0.0, 0.0)), _cylinder(17.0, 40.0, (0.0, 0.0, -5.0)))
+    for k in range(6):
+        window = _box(10.0, 6.0, 12.0, at=(14.0, -3.0, 9.0))
+        turn = gp_Trsf()
+        turn.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), math.radians(30.0 + 60.0 * k))
+        ring = _cut(ring, BRepBuilderAPI_Transform(window, turn).Shape())
+    return to_step(_cut(ring, _box(10.0, 20.0, 40.0, at=(19.5, -10.0, -5.0))))
+
+
+# A 60 x 40 x 20 block with two Ø6 holes along Y: one through, one blind from
+# the −Y face, 9 deep. Expected: −Y reaches both, so on an indexer they are cut
+# at one position — no index move — exactly as the 3-axis mill cuts them in one
+# −Y setup.
+def block_with_two_holes_along_y() -> bytes:
+    shape = _box(*BLOCK)
+    shape = _cut(shape, _cylinder(3.0, 60.0, (15.0, -10.0, 10.0), direction=(0.0, 1.0, 0.0)))
+    return to_step(_cut(shape, _cylinder(3.0, 10.0, (45.0, -1.0, 10.0), direction=(0.0, 1.0, 0.0))))
+
+
+# A Ø30 x 60 shaft along Z with a 6 mm wide groove down to Ø24 at z 27..33.
+# Expected: the groove's bottom and its two walls are reached by no end of the
+# shaft along the axis — every axial ray meets the groove's other side — but
+# every ray square to the spindle leaves through the groove's opening, so a
+# grooving tool reaches them in either chucking. The two end faces still need
+# two chuckings.
+def shaft_with_groove() -> bytes:
+    shaft = _cylinder(15.0, 60.0, (0.0, 0.0, 0.0))
+    ring = _cut(_cylinder(20.0, 6.0, (0.0, 0.0, 27.0)), _cylinder(12.0, 6.0, (0.0, 0.0, 27.0)))
+    return to_step(_cut(shaft, ring))

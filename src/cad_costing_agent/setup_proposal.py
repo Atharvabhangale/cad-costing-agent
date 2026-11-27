@@ -96,6 +96,7 @@ from cad_costing_agent.manufacturing_plan import (
     SETUP_TIME_DERIVATION,
     ManufacturingPlan,
     ManufacturingSetup,
+    INDEX_RULE,
     OperationTimeEstimate,
     PlannedOperation,
     index_operation,
@@ -166,6 +167,7 @@ REMOVED = "removed"
 NOT_IN_ROUTE = "not_in_route"
 NOT_A_TOOL_APPROACH = "not_a_tool_approach_process"
 NO_FEATURE_LINK = "no_feature_link"
+INDEX_LINE = "index_line"
 FEATURE_NOT_FOUND = "feature_not_found"
 UNREACHABLE = "unreachable"
 
@@ -179,6 +181,10 @@ class PlacedOperation(BaseModel):
     access: str = Field(
         description="'primary' (head-on), 'flank' (cut with the side of the tool) or 'lathe' (turned)."
     )
+    index_positions: list[str] = Field(
+        default_factory=list,
+        description="In an indexed setup: the index position(s) this operation is cut at, one per feature.",
+    )
     evidence: str
 
 
@@ -191,6 +197,13 @@ class ProposedSetup(BaseModel):
     index_positions: list[str] = Field(
         default_factory=list,
         description="For an indexed setup: the approach directions its operations are cut from, one index position each.",
+    )
+    index_cover_method: str | None = Field(
+        default=None,
+        description=(
+            "For an indexed setup: 'fewest' when every combination of its directions was tried, so "
+            "no fewer index positions reach its operations; 'greedy' when there were too many to try."
+        ),
     )
     index_moves_per_part: int | None = Field(
         default=None,
@@ -284,6 +297,22 @@ class AppliedProposal(BaseModel):
         default_factory=list,
         description="Lines the apply added: an indexed setup's index line, timed per part and uncommitted.",
     )
+    removed_operation_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Index lines from an earlier apply whose setup this apply emptied of every other "
+            "operation: superseded and deleted, with the setup, so their moves and that setup's "
+            "time are not charged for work that has moved. Not recorded as the engineer's rejection."
+        ),
+    )
+    stale_index_line_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Index lines whose setup this apply moved some, not all, operations out of. Kept for "
+            "the work still there, with the system time's acceptance cleared: the moves were "
+            "counted for operations that have left. Check them and accept again or type a time."
+        ),
+    )
     left_in_place: list[str] = Field(
         default_factory=list, description="Operations the proposal did not place; their setup is unchanged."
     )
@@ -301,6 +330,14 @@ def _considered(plan: ManufacturingPlan, operation: PlannedOperation) -> tuple[b
     """(considered, status, reason) for one operation."""
     if operation.user_action is UserAction.REJECTED:
         return False, REMOVED, "removed from the plan, so it is not grouped"
+    if operation.system_suggestion_rule == INDEX_RULE:
+        return (
+            False,
+            INDEX_LINE,
+            "the 4-axis indexer's moves between positions: it goes with its setup's work, not with "
+            "an approach direction — an apply that moves all of that work removes it, one that "
+            "moves part of it clears its accepted time for checking",
+        )
     if not plan.in_route(operation) or plan.is_as_formed(operation):
         return False, NOT_IN_ROUTE, "not costed on the chosen route, so it is not grouped"
     process = operation.operation_type or ""
@@ -363,6 +400,82 @@ def _label(machine: str, solid: int | None, direction: str) -> str:
     if solid is not None:
         label += f" — body {solid + 1}"
     return label
+
+
+def _fewest(
+    coverable: dict, order: Callable[[str], tuple]
+) -> tuple[list[str], str]:
+    """The fewest keys that reach every item, and how they were found.
+
+    `coverable` maps each item to {key: kind}. A deterministic greedy cover first
+    (most items reached, ties to more reached head-on, then `order`); then, with
+    at most `EXACT_COVER_LIMIT` keys, every smaller combination is tried and the
+    smallest that reaches everything is used (ties to more reached head-on, then
+    `order`), its keys ordered the greedy way. Returns (keys, 'fewest' | 'greedy').
+    """
+
+    def greedy(allowed: set[str] | None) -> list[str]:
+        uncovered = set(coverable)
+        picked: list[str] = []
+        while uncovered:
+            keys = sorted(
+                {key for item in uncovered for key in coverable[item] if allowed is None or key in allowed},
+                key=order,
+            )
+            best = max(
+                keys,
+                key=lambda key: (
+                    sum(1 for item in uncovered if key in coverable[item]),
+                    sum(1 for item in uncovered if coverable[item].get(key) in (PRIMARY, LATHE)),
+                    -keys.index(key),
+                ),
+            )
+            picked.append(best)
+            uncovered -= {item for item in uncovered if best in coverable[item]}
+        return picked
+
+    chosen = greedy(None)
+    every_key = sorted({key for options in coverable.values() for key in options}, key=order)
+    method = "fewest" if len(every_key) <= EXACT_COVER_LIMIT else "greedy"
+    if method == "fewest" and len(chosen) > 1:
+        bit = {item: 1 << index for index, item in enumerate(sorted(coverable))}
+        everything = sum(bit.values())
+        reach = {key: sum(bit[i] for i in coverable if key in coverable[i]) for key in every_key}
+        head_on = {
+            key: sum(bit[i] for i in coverable if coverable[i].get(key) in (PRIMARY, LATHE))
+            for key in every_key
+        }
+        for size in range(1, len(chosen)):
+            best_combo: tuple[int, tuple[str, ...]] | None = None
+            for combo in combinations(every_key, size):
+                covered = 0
+                for key in combo:
+                    covered |= reach[key]
+                if covered != everything:
+                    continue
+                facing = 0
+                for key in combo:
+                    facing |= head_on[key]
+                score = bin(facing).count("1")
+                if best_combo is None or score > best_combo[0]:
+                    best_combo = (score, combo)
+            if best_combo is not None:
+                chosen = greedy(set(best_combo[1]))
+                break
+    return chosen, method
+
+
+def _assign(coverable: dict, chosen: list[str]) -> dict:
+    """Each item to the earliest chosen key that reaches it head-on, else the earliest that reaches it."""
+    assignment = {}
+    for item, options in coverable.items():
+        head_on = [key for key in chosen if options.get(key) in (PRIMARY, LATHE)]
+        assignment[item] = head_on[0] if head_on else next(key for key in chosen if key in options)
+    return assignment
+
+
+def _square_to(vector: tuple, axis: tuple) -> bool:
+    return abs(sum(a * b for a, b in zip(vector, axis))) < 1e-6
 
 
 def unavailable(reason: str, *, component_id: str | None = None) -> SetupProposal:
@@ -492,60 +605,8 @@ def propose_setups(
         machine, solid, direction = meta[key]
         return (-1 if solid is None else solid, machine == LATHE_MACHINE, direction_order(direction))
 
-    def greedy(allowed: set[str] | None) -> list[str]:
-        """Deterministic greedy cover, optionally from a given set of directions only."""
-        uncovered = set(coverable)
-        picked: list[str] = []
-        while uncovered:
-            keys = sorted(
-                {key for op in uncovered for key in coverable[op] if allowed is None or key in allowed},
-                key=order,
-            )
-            best = max(
-                keys,
-                key=lambda key: (
-                    sum(1 for op in uncovered if key in coverable[op]),
-                    sum(1 for op in uncovered if coverable[op].get(key) in (PRIMARY, LATHE)),
-                    -keys.index(key),
-                ),
-            )
-            picked.append(best)
-            uncovered -= {op for op in uncovered if best in coverable[op]}
-        return picked
-
-    chosen = greedy(None)
-    every_key = sorted({key for options in coverable.values() for key in options}, key=order)
-    cover_method = "fewest" if len(every_key) <= EXACT_COVER_LIMIT else "greedy"
-    if cover_method == "fewest" and len(chosen) > 1:
-        bit = {op: 1 << index for index, op in enumerate(sorted(coverable))}
-        everything = sum(bit.values())
-        reach = {key: sum(bit[op] for op in coverable if key in coverable[op]) for key in every_key}
-        head_on = {
-            key: sum(bit[op] for op in coverable if coverable[op].get(key) in (PRIMARY, LATHE))
-            for key in every_key
-        }
-        for size in range(1, len(chosen)):
-            best_combo: tuple[int, tuple[str, ...]] | None = None
-            for combo in combinations(every_key, size):
-                covered = 0
-                for key in combo:
-                    covered |= reach[key]
-                if covered != everything:
-                    continue
-                facing = 0
-                for key in combo:
-                    facing |= head_on[key]
-                score = bin(facing).count("1")
-                if best_combo is None or score > best_combo[0]:
-                    best_combo = (score, combo)
-            if best_combo is not None:
-                chosen = greedy(set(best_combo[1]))
-                break
-
-    assignment: dict[str, str] = {}
-    for operation_id, options in coverable.items():
-        head_on = [key for key in chosen if options.get(key) in (PRIMARY, LATHE)]
-        assignment[operation_id] = head_on[0] if head_on else next(k for k in chosen if k in options)
+    chosen, cover_method = _fewest(coverable, order)
+    assignment = _assign(coverable, chosen)
 
     operations = {o.operation_id: o for o in plan.operations}
     setups: list[ProposedSetup] = []
@@ -553,28 +614,63 @@ def propose_setups(
         members = [o for o in plan.ordered if assignment.get(o.operation_id) == key]
         if not members:
             continue
+        on, solid, direction = meta[key]
+        # In an indexed setup each feature is cut at one index position, and the
+        # positions are chosen as their own fewest cover — never just the first
+        # direction each feature happens to list, which counted moves the
+        # indexer never needs to make.
+        at: dict[tuple[str, str], str] = {}
+        positions: list[str] = []
+        index_cover_method: str | None = None
+        if on == INDEXER:
+            items: dict[tuple[str, str], dict[str, str]] = {}
+            for operation in members:
+                for fid in operation.feature_ids:
+                    options: dict[str, str] = {}
+                    for c in by_feature[fid].candidates:
+                        if c.reachable and c.kind in (PRIMARY, FLANK) and _square_to(
+                            c.direction.as_tuple(), axis_vector
+                        ):
+                            options[c.direction_key] = (
+                                PRIMARY if options.get(c.direction_key) == PRIMARY else c.kind
+                            )
+                    items[(operation.operation_id, fid)] = options
+            positions, index_cover_method = _fewest(items, direction_order)
+            at = _assign(items, positions)
+            positions = [p for p in positions if p in set(at.values())]
+
+        def candidate_for(fid: str, operation_id: str):
+            if on == INDEXER:
+                wanted = at[(operation_id, fid)]
+                return next(
+                    (
+                        c
+                        for c in by_feature[fid].candidates
+                        if c.reachable and c.kind in (PRIMARY, FLANK) and c.direction_key == wanted
+                    ),
+                    None,
+                )
+            return next(
+                (
+                    c
+                    for c in by_feature[fid].candidates
+                    if c.direction_key == direction
+                    and c.reachable
+                    and (c.kind == LATHE) == (on == LATHE_MACHINE)
+                ),
+                None,
+            )
+
         placed = []
         for operation in members:
+            used = {fid: candidate_for(fid, operation.operation_id) for fid in operation.feature_ids}
             kind = coverable[operation.operation_id][key]
+            if on == INDEXER:
+                # The access is the one at the position actually used.
+                kinds = {c.kind for c in used.values() if c is not None}
+                kind = PRIMARY if kinds == {PRIMARY} else FLANK
             evidence = "; ".join(
-                next(
-                    (
-                        f"{fid}: {c.reason} ({c.basis})"
-                        for c in by_feature[fid].candidates
-                        if (
-                            c.direction_key == meta[key][2]
-                            or (
-                                meta[key][0] == INDEXER
-                                and abs(sum(a * b for a, b in zip(c.direction.as_tuple(), axis_vector)))
-                                < 1e-6
-                            )
-                        )
-                        and c.reachable
-                        and (c.kind == LATHE) == (meta[key][0] == LATHE_MACHINE)
-                    ),
-                    fid,
-                )
-                for fid in operation.feature_ids
+                f"{fid}: {c.reason} ({c.basis})" if c is not None else fid for fid, c in used.items()
             )
             placed.append(
                 PlacedOperation(
@@ -582,30 +678,22 @@ def propose_setups(
                     operation_name=operation.operation_name,
                     feature_ids=list(operation.feature_ids),
                     access=kind,
+                    index_positions=(
+                        list(dict.fromkeys(at[(operation.operation_id, fid)] for fid in operation.feature_ids))
+                        if on == INDEXER
+                        else []
+                    ),
                     evidence=evidence,
                 )
             )
         first = members[0].operation_id
-        on, solid, direction = meta[key]
-        positions: list[str] = []
-        if on == INDEXER:
-            for operation in members:
-                for fid in operation.feature_ids:
-                    used = next(
-                        c.direction_key
-                        for c in by_feature[fid].candidates
-                        if c.reachable
-                        and c.kind != LATHE
-                        and abs(sum(a * b for a, b in zip(c.direction.as_tuple(), axis_vector))) < 1e-6
-                    )
-                    if used not in positions:
-                        positions.append(used)
         moves = len(positions) - 1 if on == INDEXER and len(positions) > 1 else None
         setups.append(
             ProposedSetup(
                 position=len(setups) + 1,
                 machine=on,
                 index_positions=positions,
+                index_cover_method=index_cover_method,
                 index_moves_per_part=moves,
                 solid_index=solid,
                 direction=vectors[key],
@@ -844,6 +932,46 @@ def apply_setup_proposal(plan: ManufacturingPlan, proposal: SetupProposal) -> Ap
     order += [o.operation_id for o in plan.ordered if o.operation_id not in set(order)]
     updated = updated.reordered(order).renumbered()
 
+    # An index line from an earlier apply belongs to its setup's work. Where
+    # this apply moved all of that work out, the line is superseded: deleted
+    # (not rejected — nobody rejected it, so no correction is recorded), and the
+    # setup is then empty and removed below. Where it moved part of the work,
+    # the line stays for what remains, but its counted moves included work that
+    # has left, so the system time's acceptance is cleared for the engineer to
+    # check. A setup this apply did not touch keeps its line as it was.
+    superseded: list[str] = []
+    stale: list[str] = []
+    for line in [o for o in plan.operations if o.system_suggestion_rule == INDEX_RULE]:
+        if line.user_action is UserAction.REJECTED:
+            continue  # the engineer's own decision, kept as the record it is
+        work_before = {
+            o.operation_id
+            for o in plan.operations_in(line.setup_id)
+            if o.system_suggestion_rule != INDEX_RULE
+        }
+        work_after = {
+            o.operation_id
+            for o in updated.operations_in(line.setup_id)
+            if o.system_suggestion_rule != INDEX_RULE
+        }
+        if work_after == work_before:
+            continue
+        if not work_after:
+            updated = updated.without(line.operation_id)
+            superseded.append(line.operation_id)
+        else:
+            updated = updated.model_copy(
+                update={
+                    "operations": [
+                        o.model_copy(update={"system_time_accepted": False})
+                        if o.operation_id == line.operation_id
+                        else o
+                        for o in updated.operations
+                    ]
+                }
+            )
+            stale.append(line.operation_id)
+
     removed: list[str] = []
     for setup in list(updated.ordered_setups):
         if setup.setup_id in occupied_before and not updated.operations_in(setup.setup_id, active_only=False):
@@ -858,7 +986,13 @@ def apply_setup_proposal(plan: ManufacturingPlan, proposal: SetupProposal) -> Ap
         removed_setup_ids=removed,
         moved_operation_ids=moved,
         added_operation_ids=added,
-        left_in_place=[o.operation_id for o in plan.ordered if o.operation_id not in placed_ids],
+        removed_operation_ids=superseded,
+        stale_index_line_ids=stale,
+        left_in_place=[
+            o.operation_id
+            for o in plan.ordered
+            if o.operation_id not in placed_ids and o.operation_id not in superseded
+        ],
     )
 
 

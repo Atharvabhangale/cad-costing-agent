@@ -18,7 +18,7 @@ uvicorn cad_costing_agent.main:app --reload
 # whatever it is pointed at.
 CAD_COSTING_DATABASE_URL=sqlite:///./scratch.db uvicorn cad_costing_agent.main:app --port 8710
 
-# Tests (2995 collected; measured without cadmodels/: 2987 pass, 8 skip; full run about 4-12 min)
+# Tests (3005 collected; measured without cadmodels/: 2997 pass, 8 skip; full run about 4-12 min)
 # cadquery-ocp must stay below 8 (pinned): 8.x drops names this code imports.
 # A git worktree has no cadmodels/ (git-ignored), so tests needing real models
 # skip there (8 skips instead of 1). Judge a branch by a run in the main tree.
@@ -527,6 +527,10 @@ the reason. Each reads the shape through the single STEP/IGES readers.
   directions along its axis) are the other `flank`/fallback rules; a fillet wrapping past a half
   turn stays unplaced with that reason. Turning operations get the `lathe` kind (features named
   by `turned_feature_ids`) and their own chuckings — a lathe and a mill never share a setup. A
+  turned feature no end reaches along the axis (a groove's bottom and walls) is checked radially
+  (`_radial_candidates`, rule `turned_radial`: a ray square to the spindle from every sampled
+  point) and offered to both chuckings; never offer the radial check to a feature an end
+  already reaches, or both end faces would merge into one chucking. A
   multi-body part is checked body by body (`ShapeRays(shape, obstacle=solid)`; `BODY_NOTE` on
   the proposal) and two bodies never share a setup. A one-body milled proposal keys and labels
   exactly as before. With at most `EXACT_COVER_LIMIT` directions the fewest setups are found by
@@ -535,7 +539,10 @@ the reason. Each reads the shape through the single STEP/IGES readers.
   response must stay byte-identical without the field (a test holds it). `4_axis_indexer` takes
   `rotary_axis` (X/Y/Z, or absent: each is tried and `choose_rotary_axis` keeps the one placing
   the most, saying what each placed); every mill direction square to the axis keys into one
-  indexed setup per body, with its `index_positions`. Only then do planar faces get the
+  indexed setup per body. Its `index_positions` are their own fewest cover (`_fewest`, the same
+  search as the setups; `index_cover_method`), and each placed operation names the position it
+  is cut at and the access *there* — never the first direction a feature happens to list,
+  which counted moves nobody makes. Only then do planar faces get the
   side-milling direction in their plane square to the axis (`_indexed_flank_candidates`) — on
   the 3-axis mill that direction would invent a setup.
   **Index time is per part, never in the setup** (setup is charged once per batch, cycle x
@@ -546,6 +553,13 @@ the reason. Each reads the shape through the single STEP/IGES readers.
   states none, so the line is needs-input and left out until timed — never zero.
   `estimate_missing_times` skips it. `illustrative-indexer-2026` is published by
   `scripts/publish_illustrative_indexer_time_profile.py`.
+  **An index line goes with its setup's work.** A later proposal lists it as `index_line`,
+  never moves it, and `apply_setup_proposal` decides its fate from what the apply did to its
+  setup: all other work moved out -> the line is deleted (`without`, not `rejected()` — nobody
+  rejected it, so no correction is recorded) and the setup removed (`removed_operation_ids`);
+  some moved -> kept with `system_time_accepted` cleared (`stale_index_line_ids`); untouched
+  -> kept as it was. A line the engineer rejected is their record and is never deleted. Keeping
+  a superseded line charged its moves and its old setup's time a second time.
 - **K is the engineer's.** `/cad/sheet-metal`'s `k_factor` (0 < K <= 0.5) has no default;
   without it `flat_pattern` is null and `needs_input` is `["k_factor"]`. `features/sheet_metal.py`
   imports only `features.topology`; what sheet cannot make is handed in from `main.py`

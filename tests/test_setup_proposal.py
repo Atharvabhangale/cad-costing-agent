@@ -494,7 +494,9 @@ def test_a_4_axis_indexer_places_every_window_wall_in_one_setup():
     assert len(indexed) == 1
     assert set(indexed[0].operation_ids) == _window_walls(plan)
     assert indexed[0].direction_label == "4-axis, indexed about Z"
-    assert len(indexed[0].index_positions) >= 3
+    # Three lines through opposite windows, each reaching four walls: the fewest.
+    assert len(indexed[0].index_positions) == 3
+    assert indexed[0].index_cover_method == "fewest"
     assert all(placed.access == "flank" for placed in indexed[0].operations)
     assert all("4-axis indexer" in placed.evidence for placed in indexed[0].operations)
     # Directions along the rotary axis are still their own setups.
@@ -712,6 +714,283 @@ def test_estimating_missing_times_leaves_the_index_line_alone():
 def test_the_time_editor_offers_the_index_time():
     html = (STATIC_PATH / "index.html").read_text(encoding="utf-8")
     assert 'data-param="rotary_index_minutes_per_position"' in html
+
+
+# ----------------------------------------------------------- re-applying, and the fewest positions
+
+
+def _accepted(plan):
+    """Every system time and setup time accepted, as "use all estimates" would."""
+    body = json.loads(plan.model_dump_json())
+    for operation in body["operations"]:
+        if operation["system_suggested_cycle_time"]:
+            operation["system_time_accepted"] = True
+    for setup in body["setups"]:
+        if setup["system_setup_time_minutes"] is not None:
+            setup["system_setup_time_accepted"] = True
+    return ManufacturingPlan.model_validate(body)
+
+
+def _applied(data: bytes, plan, machine="4_axis_indexer", rotary_axis="Z"):
+    form = {"manufacturing_plan": plan.model_dump_json(), "machine": machine}
+    if rotary_axis:
+        form["rotary_axis"] = rotary_axis
+    response = client.post("/cad/setups/apply-proposal", files={"file": ("part.step", data)}, data=form)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    return ManufacturingPlan.model_validate(body["plan"]), body
+
+
+def _index_lines(plan):
+    return [o for o in plan.operations if o.operation_id.endswith("-INDEX")]
+
+
+def _cost_at_ten(plan):
+    response = client.post(
+        "/operations/plan-cost-preview?quantity=10&rate_set_id=poc-default",
+        json=json.loads(plan.model_dump_json()),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_applying_the_same_indexer_proposal_again_replaces_its_index_line():
+    data = approach_fixtures.ring_with_radial_windows()
+    first, _ = _applied(data, _ring_plan(_indexer_profile(0.05)))
+    first = _accepted(first)
+    old_line = _index_lines(first)[0].operation_id
+    old_setup = first.get(old_line).setup_id
+
+    second, body = _applied(data, first)
+    second = _accepted(second)
+
+    # One index line, in the new indexed setup; the old line and its emptied
+    # setup are gone, so neither is charged for work that has moved.
+    assert [o.operation_id for o in _index_lines(second)] == body["added_operation_ids"]
+    assert body["removed_operation_ids"] == [old_line]
+    assert old_setup in body["removed_setup_ids"]
+    assert old_setup not in {s.setup_id for s in second.setups}
+    assert old_line not in body["left_in_place"]
+    assert len({o.operation_id for o in second.operations}) == len(second.operations)
+    # The same work, so the same price and the same time as after the first apply
+    # (the setups are new ids, so only the figures are compared).
+    before, after = _cost_at_ten(first), _cost_at_ten(second)
+    for key in ("total_operation_cost", "setup_cost", "run_cost"):
+        assert after[key] == before[key], key
+    for key in ("setup_count", "charged_setup_count", "total_setup_time_minutes", "total_cycle_time_minutes"):
+        assert after["time"][key] == before["time"][key], key
+
+
+def test_switching_to_the_3_axis_mill_removes_an_index_line_whose_work_all_moved():
+    data = approach_fixtures.block_with_top_and_side_holes()
+    plan = full_plan("block_with_top_and_side_holes")
+    plan = plan.model_copy(
+        update={"operations": [o if o.feature_type == "hole" else o.rejected() for o in plan.operations]}
+    )
+    indexed, body = _applied(data, plan, rotary_axis="Y")
+    assert len(_index_lines(indexed)) == 1
+    line = _index_lines(indexed)[0]
+
+    milled, body = _applied(data, indexed, machine="3_axis_mill", rotary_axis=None)
+
+    assert _index_lines(milled) == []
+    assert body["removed_operation_ids"] == [line.operation_id]
+    assert line.setup_id in body["removed_setup_ids"]
+    # No setup is left holding nothing but an index line.
+    assert all(
+        any(not o.operation_id.endswith("-INDEX") for o in milled.operations_in(s.setup_id, active_only=False))
+        for s in milled.setups
+    )
+
+
+def test_an_index_line_whose_setup_keeps_some_work_stays_with_its_acceptance_cleared():
+    # On the indexer about Z the flat and the window walls share one setup. The
+    # 3-axis mill reaches the flat but not the walls, so applying it moves the
+    # flat out and leaves the walls — which still need the indexer.
+    data = approach_fixtures.ring_with_radial_windows_and_a_flat()
+    shape, recognition = shape_and_features(data, "step")
+    plan = build_plan(
+        suggest_operations(recognition).suggestions, units="mm", profile=_indexer_profile(0.05)
+    )
+    indexed, _ = _applied(data, plan)
+    indexed = _accepted(indexed)
+    line = _index_lines(indexed)[0]
+    assert line.system_time_accepted is True
+    work_before = {o.operation_id for o in indexed.operations_in(line.setup_id)} - {line.operation_id}
+
+    milled, body = _applied(data, indexed, machine="3_axis_mill", rotary_axis=None)
+
+    kept = milled.get(line.operation_id)
+    work_after = {o.operation_id for o in milled.operations_in(kept.setup_id)} - {line.operation_id}
+    assert work_after and work_after < work_before
+    assert body["stale_index_line_ids"] == [line.operation_id]
+    assert body["removed_operation_ids"] == []
+    # Its moves were counted for work that has left: no longer accepted, so it is
+    # left out of the cost until the engineer checks it — never silently kept.
+    assert kept.system_time_accepted is False
+    assert kept.operation_id in [o.operation_id for o in milled.uncosted_operations()]
+
+
+def test_a_setup_the_apply_does_not_touch_keeps_its_index_line_as_it_was():
+    # The 3-axis mill places none of the ring's window walls, so the indexed setup
+    # that holds only them is not touched, and its accepted index line stands.
+    data = approach_fixtures.ring_with_radial_windows()
+    indexed, _ = _applied(data, _ring_plan(_indexer_profile(0.05)))
+    indexed = _accepted(indexed)
+    line = _index_lines(indexed)[0]
+
+    milled, body = _applied(data, indexed, machine="3_axis_mill", rotary_axis=None)
+
+    assert milled.get(line.operation_id) == indexed.get(line.operation_id).model_copy(
+        update={"sequence_position": milled.get(line.operation_id).sequence_position}
+    )
+    assert body["removed_operation_ids"] == [] and body["stale_index_line_ids"] == []
+
+
+def test_an_index_line_the_engineer_rejected_is_kept_as_the_record():
+    data = approach_fixtures.ring_with_radial_windows()
+    indexed, _ = _applied(data, _ring_plan(_indexer_profile(0.05)))
+    line = _index_lines(indexed)[0]
+    rejected = indexed.model_copy(
+        update={
+            "operations": [
+                o.rejected() if o.operation_id == line.operation_id else o for o in indexed.operations
+            ]
+        }
+    )
+
+    again, body = _applied(data, rejected)
+
+    assert again.get(line.operation_id).user_action is UserAction.REJECTED
+    assert line.operation_id not in body["removed_operation_ids"]
+
+
+def test_the_proposal_lists_an_index_line_as_going_with_its_setup():
+    data = approach_fixtures.ring_with_radial_windows()
+    indexed, _ = _applied(data, _ring_plan(_indexer_profile(0.05)))
+    line = _index_lines(indexed)[0]
+    proposal = client.post(
+        "/cad/setups/propose",
+        files={"file": ("ring.step", data)},
+        data={"manufacturing_plan": indexed.model_dump_json(), "machine": "4_axis_indexer", "rotary_axis": "Z"},
+    ).json()
+    entry = next(u for u in proposal["unplaced"] if u["operation_id"] == line.operation_id)
+    assert entry["status"] == "index_line"
+    assert "goes with its setup's work" in entry["reason"]
+
+
+def test_two_holes_one_direction_reaches_are_cut_at_one_index_position():
+    data = approach_fixtures.block_with_two_holes_along_y()
+    shape, recognition = shape_and_features(data, "step")
+    plan = build_plan(suggest_operations(recognition).suggestions, units="mm")
+    plan = plan.model_copy(
+        update={"operations": [o if o.feature_type == "hole" else o.rejected() for o in plan.operations]}
+    )
+    features = features_to_analyse(plan, list(recognition.features))
+    for axis_name, axis in (("Z", (0.0, 0.0, 1.0)), ("X", (1.0, 0.0, 0.0))):
+        proposal = propose_setups(
+            plan,
+            approach_directions(shape, features, rotary_axis=axis),
+            machine="4_axis_indexer",
+            rotary_axis=axis_name,
+        )
+        indexed = next(s for s in proposal.setups if s.machine == "4_axis_indexer")
+        # The through hole could be drilled from +Y, but −Y reaches both holes.
+        assert indexed.index_positions == ["-Y"], axis_name
+        assert indexed.index_moves_per_part is None and indexed.index_time is None
+        assert all(p.index_positions == ["-Y"] and p.access == "primary" for p in indexed.operations)
+
+    # Applying adds no index line: there is nothing to index between.
+    response = client.post(
+        "/cad/setups/apply-proposal",
+        files={"file": ("block.step", data)},
+        data={"manufacturing_plan": plan.model_dump_json(), "machine": "4_axis_indexer", "rotary_axis": "Z"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["added_operation_ids"] == []
+
+
+def test_index_positions_are_the_fewest_and_each_operation_names_its_own():
+    plan = full_plan("block_with_top_and_side_holes")
+    shape, recognition, _ = _analysed("block_with_top_and_side_holes")
+    proposal = propose_setups(
+        plan,
+        approach_directions(
+            shape, features_to_analyse(plan, list(recognition.features)), rotary_axis=(0.0, 1.0, 0.0)
+        ),
+        machine="4_axis_indexer",
+        rotary_axis="Y",
+    )
+    indexed = next(s for s in proposal.setups if s.machine == "4_axis_indexer")
+    # The top hole needs +Z and the side hole +X; every face is reached from one
+    # of the two, so two positions and one move — not one per face.
+    assert sorted(indexed.index_positions) == ["+X", "+Z"]
+    assert indexed.index_moves_per_part == 1
+    by_feature = {a.feature_id: a for a in proposal.features}
+    for placed in indexed.operations:
+        assert placed.index_positions and set(placed.index_positions) <= set(indexed.index_positions)
+        used = [
+            c
+            for fid in placed.feature_ids
+            for c in by_feature[fid].candidates
+            if c.direction_key in placed.index_positions and c.reachable and c.kind != "lathe"
+        ]
+        # The access named is the access at the position actually used.
+        assert placed.access == ("primary" if all(c.kind == "primary" for c in used) else "flank")
+
+
+# ----------------------------------------------------------- a groove, turned radially
+
+
+def test_a_groove_is_reached_radially_in_either_chucking():
+    shape, recognition = shape_and_features(approach_fixtures.shaft_with_groove(), "step")
+    plan = build_plan(suggest_operations(recognition).suggestions, units="mm")
+    turned = turned_feature_ids(plan)
+    assert len(turned) == 7
+    approaches = approach_directions(
+        shape, features_to_analyse(plan, list(recognition.features)), turned=turned
+    )
+    by_feature = {a.feature_id: a for a in approaches}
+    groove = {
+        f.feature_id
+        for f in recognition.features
+        if (f.feature_type.value == "cylinder" and round(f.dimensions["diameter_mm"]) == 24)
+        or (f.feature_type.value == "plane" and round(f.dimensions["area_mm2"]) == 254)
+    }
+    assert len(groove) == 3  # the groove's bottom and its two walls
+    for fid in groove:
+        approach = by_feature[fid]
+        assert approach.rule == "turned_radial" and approach.status == "reachable"
+        radial = [c for c in approach.candidates if "radial" in c.basis]
+        assert sorted(c.direction_key for c in radial if c.reachable) == ["+Z", "-Z"]
+        # No end of the shaft reaches it along the axis.
+        assert not any(c.reachable for c in approach.candidates if "radial" not in c.basis)
+
+    proposal = propose_setups(plan, approaches)
+    assert proposal.unplaced == []
+    assert proposal.confidence is Confidence.MEDIUM
+    chuckings = {s.direction_key: s for s in proposal.setups}
+    assert set(chuckings) == {"+Z", "-Z"} and all(s.machine == "lathe" for s in chuckings.values())
+    # Facing the two ends still takes two chuckings.
+    ends = [
+        f.feature_id
+        for f in recognition.features
+        if f.feature_type.value == "plane" and round(f.dimensions["area_mm2"]) == 707
+    ]
+    assert len(ends) == 2
+    homes = {s.direction_key for s in proposal.setups for fid in ends if fid in s.feature_ids}
+    assert homes == {"+Z", "-Z"}
+
+
+def test_a_turned_feature_an_end_reaches_gets_no_radial_candidate():
+    shape, recognition = shape_and_features(step_fixtures.stepped_shaft_with_axial_hole(), "step")
+    plan = build_plan(suggest_operations(recognition).suggestions, units="mm")
+    approaches = approach_directions(
+        shape, features_to_analyse(plan, list(recognition.features)), turned=turned_feature_ids(plan)
+    )
+    turned = [a for a in approaches if a.feature_id in turned_feature_ids(plan)]
+    assert turned and all(a.rule in ("turned_about_axis", "turned_face_normal") for a in turned)
+    assert not any("radial" in c.basis for a in turned for c in a.candidates)
 
 
 def test_the_proposal_is_deterministic():
