@@ -1411,6 +1411,86 @@ def _turning(
     return cycle, "turning_time_baseline_v1", evidence, assumptions, parameters
 
 
+INTERNAL_GROOVE_METHOD = "internal_groove_turning_v1"
+
+
+def _internal_groove(
+    dimensions: dict[str, float], a: TimeAssumptions
+) -> tuple[float, str, list[str], list[str], dict[str, float]] | OperationTimeEstimate:
+    """A groove inside a bore, cut by a bar through the bore: the turning model, inside out.
+
+    The radial stock is exact — the groove's diameter less the bore's it is cut
+    from — so no allowance is assumed. Passes traverse the groove's width at the
+    turning parameters, the way an external groove is timed. Reached only for
+    turning on a hole whose subtype is `internal_groove`, by the feature.
+    """
+    diameter = _positive(dimensions, "diameter_mm")
+    width = _positive(dimensions, "depth_mm")
+    bore = _positive(dimensions, "bore_diameter_mm")
+    missing = [
+        name
+        for name, value in (("diameter_mm", diameter), ("depth_mm", width), ("bore_diameter_mm", bore))
+        if value is None
+    ]
+    if missing:
+        return _needs_input(
+            "An internal groove's time needs its diameter, its width and the diameter of the "
+            f"bore it is cut from, and this feature does not carry {' and '.join(missing)}. No "
+            "time is assumed.",
+            missing,
+            a.is_illustrative,
+        )
+    radial = (diameter - bore) / 2.0
+    if radial <= 0:
+        return _needs_input(
+            f"The groove (Ø{diameter:g} mm) is not wider than the bore it is cut from "
+            f"(Ø{bore:g} mm), so there is no stock to time. No time is assumed.",
+            ["bore_diameter_mm"],
+            a.is_illustrative,
+        )
+
+    rpm = _spindle_rpm(a.turning_cutting_speed_m_per_min, diameter, a)
+    feed_rate = a.turning_feed_mm_per_rev * rpm
+    passes = max(1, math.ceil(radial / a.turning_depth_of_cut_mm))
+    travel = width + a.turning_approach_mm
+    cycle = passes * travel / feed_rate
+
+    evidence = [
+        f"Ø{diameter:g} mm internal groove, {width:g} mm wide, cut from a Ø{bore:g} mm bore",
+        f"spindle speed {rpm:.0f} rpm = 1000 × {a.turning_cutting_speed_m_per_min:g} m/min "
+        f"/ (π × {diameter:g} mm)",
+        f"feed rate {feed_rate:.1f} mm/min = {a.turning_feed_mm_per_rev:g} mm/rev × {rpm:.0f} rpm",
+        f"{passes} pass(es) = ceil({radial:g} mm radial stock (Ø{bore:g} bore to Ø{diameter:g}) / "
+        f"{a.turning_depth_of_cut_mm:g} mm depth of cut)",
+        f"travel per pass {travel:g} mm = {width:g} mm + {a.turning_approach_mm:g} mm approach",
+    ]
+    assumptions = [
+        f"cutting speed {a.turning_cutting_speed_m_per_min:g} m/min, feed "
+        f"{a.turning_feed_mm_per_rev:g} mm/rev, depth of cut {a.turning_depth_of_cut_mm:g} mm — "
+        "the turning parameters; a bar reaching through a bore is usually cut lighter than an "
+        "external tool, so this can only under-state",
+        "timed as passes traversing the groove's width, as an external groove is; a groove no "
+        "wider than the grooving insert is plunged in one pass, and the insert's width is not "
+        "known, so the two are not told apart",
+        "passing the bar into the bore and out again is the approach allowance only",
+        f"approach allowance {a.turning_approach_mm:g} mm",
+        f"spindle limited to {a.min_spindle_rpm:g}–{a.max_spindle_rpm:g} rpm",
+    ]
+    parameters = {
+        "turning_cutting_speed_m_per_min": a.turning_cutting_speed_m_per_min,
+        "turning_feed_mm_per_rev": a.turning_feed_mm_per_rev,
+        "turning_depth_of_cut_mm": a.turning_depth_of_cut_mm,
+        "turning_approach_mm": a.turning_approach_mm,
+        "turning_setup_minutes": a.turning_setup_minutes,
+        "min_spindle_rpm": a.min_spindle_rpm,
+        "max_spindle_rpm": a.max_spindle_rpm,
+        "resolved_spindle_rpm": round(rpm, 3),
+        "resolved_feed_rate_mm_per_min": round(feed_rate, 3),
+        "passes": float(passes),
+    }
+    return cycle, INTERNAL_GROOVE_METHOD, evidence, assumptions, parameters
+
+
 _WELDING_PARAMETERS = (
     "welding_mm_per_pass",
     "welding_arc_on_factor",
@@ -2226,6 +2306,13 @@ def estimate_operation_time(
         outcome = _die_casting(dimensions, material, a)
     elif process == "turning" and (feature_type or "").lower() == "plane":
         outcome = _facing(dimensions, a)
+    elif (
+        process == "turning"
+        and (feature_type or "").lower() == "hole"
+        and (feature_subtype or "").lower() == "internal_groove"
+    ):
+        # Inside a bore: the stock is the groove less the bore, never a bar.
+        outcome = _internal_groove(dimensions, a)
     elif process == "turning":
         outcome = _turning(dimensions, a, stock_diameter_mm)
     elif (
@@ -2353,6 +2440,7 @@ def estimate_for_suggestion(
 __all__ = [
     "DEFAULT_ASSUMPTIONS",
     "INDEX_METHOD",
+    "INTERNAL_GROOVE_METHOD",
     "estimate_index_time",
     "DrillingOption",
     "drilling_options",

@@ -71,6 +71,7 @@ from cad_costing_agent.features.model import (
 )
 from cad_costing_agent.features.rotational import (
     RotationalForm,
+    on_axis,
     parallel,
     rotational_form,
     rotational_form_by_solid,
@@ -92,6 +93,8 @@ KNOWN_OPERATION_TYPES = (DRILLING, MILLING, TURNING)
 # Named here because the route recommendation reads it to say which cylinders it
 # counts as milled bosses — the two must name the same features.
 BOSS_MILLING_RULE = "external_cylinder_to_boss_milling"
+INTERNAL_GROOVE_RULE = "internal_groove_to_turning"
+"""A groove inside a bore on a body of revolution about the bore's own axis: grooved on the lathe."""
 
 NOT_COSTED_REASON = (
     "Suggested operation — not yet costed because processing time has not been estimated."
@@ -334,6 +337,15 @@ class _Context:
     # features. With one solid this is the whole-model answer again.
     form_by_solid: dict[int, RotationalForm] = field(default_factory=dict)
     solid_count: int = 1
+    # The whole model's form when it is one body of revolution, with its axis line.
+    turning_form: RotationalForm | None = None
+
+    def turning_form_for(self, feature: Feature) -> RotationalForm | None:
+        """The body of revolution this feature's body is, if it is one: the whole model's, else its solid's."""
+        if self.turning_form is not None:
+            return self.turning_form
+        form = self.solid_form(feature)
+        return form if form is not None and form.observed is True else None
 
     def solid_form(self, feature: Feature) -> RotationalForm | None:
         return self.form_by_solid.get(feature.solid_index)
@@ -398,6 +410,8 @@ def _hole_rule(feature: Feature, context: _Context) -> _Proposal | _Decline:
                 "established by the geometry. No operation is suggested."
             ),
         )
+    elif base == "internal_groove":
+        return _internal_groove_proposal(feature, context)
     elif base == "enclosed":
         return _Decline(
             rule_id="enclosed_hole_declined",
@@ -430,6 +444,42 @@ def _hole_rule(feature: Feature, context: _Context) -> _Proposal | _Decline:
         ceiling=Confidence.HIGH,
         alternatives=alternatives,
         extra_evidence=extra,
+    )
+
+
+def _internal_groove_proposal(feature: Feature, context: _Context) -> _Proposal | _Decline:
+    """A groove inside a bore: turned on the lathe when the body turns about the bore's axis."""
+    bore = feature.dimensions.get("bore_diameter_mm")
+    form = context.turning_form_for(feature)
+    if form is not None and on_axis(feature, form):
+        return _Proposal(
+            operation_type=TURNING,
+            rule_id=INTERNAL_GROOVE_RULE,
+            reason=(
+                "a groove inside a coaxial bore, on a body of revolution about that same axis, "
+                "which is cut on the lathe by a grooving bar entering through the bore"
+            ),
+            # Medium at most: whether a bar reaches it depends on the bore's length
+            # and the shop's bars, which the setup proposal checks, not this rule.
+            ceiling=Confidence.MEDIUM,
+            alternatives=(MILLING,),
+            extra_evidence=(
+                f"the groove opens into a Ø{bore:g} mm bore, which the bar must pass through"
+                if bore
+                else "the groove opens into a narrower coaxial bore, which the bar must pass through",
+                f"rotational test: {form.detail}",
+                "whether a bar reaches it — the bore's length against the shop's longest bar "
+                "overhang — is checked by the setup proposal, which needs that ratio stated",
+            ),
+        )
+    return _Decline(
+        rule_id="internal_groove_off_turning_axis_declined",
+        reason=(
+            "a groove inside a bore, on a part that does not turn about the bore's axis. On a "
+            "mill it is cut by circular interpolation with a slotting cutter through the bore; "
+            "no approach rule or time model covers that yet, so no operation is suggested — add "
+            "one by hand."
+        ),
     )
 
 
@@ -726,6 +776,12 @@ def _operation_name(feature: Feature, operation_type: str) -> str:
     )
     if operation_type == TURNING and feature.feature_type is FeatureType.PLANE:
         verb = "Face"
+    if feature.feature_type is FeatureType.HOLE and feature.subtype == "internal_groove":
+        d = feature.dimensions
+        name = f"{verb} internal groove Ø{d.get('diameter_mm', 0):g} mm × {d.get('depth_mm', 0):g} mm wide"
+        if d.get("bore_diameter_mm"):
+            name += f" in a Ø{d['bore_diameter_mm']:g} mm bore"
+        return name
     return f"{verb} {describe_feature(feature)}"
 
 
@@ -777,6 +833,7 @@ def suggest_operations(
     context = _Context(
         largest_plane_area_by_solid=_largest_plane_area_by_solid(recognition.features),
         turning_axis=form.axis if form.observed else None,
+        turning_form=form if form.observed else None,
         form_by_solid=form_by_solid,
         solid_count=max(recognition.solid_count, len(form_by_solid), 1),
     )
@@ -1065,6 +1122,7 @@ __all__ = [
     "MILLING",
     "TURNING",
     "BOSS_MILLING_RULE",
+    "INTERNAL_GROOVE_RULE",
     "KNOWN_OPERATION_TYPES",
     "MIN_PLANE_AREA_SHARE",
     "NOT_COSTED_REASON",

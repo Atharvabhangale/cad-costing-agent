@@ -1178,7 +1178,9 @@ prove a flat exists but not that material must come off it. The source ceiling c
 `faceted` at medium, since a feature fitted to polygons is weaker evidence than one read from exact
 surfaces. Nothing can raise a suggestion above its feature.
 
-**Declining is a feature.** Holes whose end conditions are ambiguous or enclosed, blends confirmed
+**Declining is a feature.** Holes whose end conditions are ambiguous or enclosed (an `internal_groove` — a
+wider bore a narrower coaxial bore breaks through — is not enclosed, and is turned on a body of
+revolution about its own axis), blends confirmed
 only partially, and planar faces below a relative significance threshold produce a
 `DeclinedSuggestion` with the gap spelled out. An unexplained absence and an invented operation are
 both worse than a stated refusal. The planar threshold is relative — a share of the largest planar
@@ -1224,7 +1226,7 @@ test parses both directions. It computes no time, no rate and no cost.
 
 **It reads what recognition already established.** No second parse: the same request that
 suggests operations classifies them. Three signals are derived from `Feature` objects —
-features cut into a solid (pockets, slots, blind and counterbored holes); a rotational form
+features cut into a solid (pockets, slots, blind and counterbored holes, internal grooves); a rotational form
 (every external cylinder on one axis, every planar face square to it); and a constant wall
 (one opposite-plane separation holding at least 75% of the planar area, thin against it, and
 agreeing with the measured volume to 10%). Each is reported as observed, not observed or not

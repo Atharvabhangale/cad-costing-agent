@@ -1641,6 +1641,10 @@ function approachRequestBody() {
   body.append("manufacturing_plan", JSON.stringify(payload));
   // A component's plan is proposed on that component's own shape only.
   if (state.planComponentId) body.append("component_id", state.planComponentId);
+  // The shop's longest boring-bar overhang is the engineer's; blank is sent as
+  // nothing, and the server then reports each bar's reach without judging it.
+  const ratio = $("approach-boring-ratio")?.value;
+  if (ratio) body.append("boring_bar_overhang_ratio", ratio);
   // The machine is the engineer's choice; the default request is the 3-axis one.
   const machine = $("approach-machine")?.value || "3_axis_mill";
   if (machine !== "3_axis_mill") {
@@ -1656,6 +1660,8 @@ function wireApproachMachine() {
   const axis = $("approach-rotary-axis");
   if (!machine || !axis || machine.dataset.wired) return;
   machine.dataset.wired = "1";
+  // A browser may restore the select's value on reload; the axis follows it.
+  axis.disabled = machine.value !== "4_axis_indexer";
   machine.addEventListener("change", () => {
     axis.disabled = machine.value !== "4_axis_indexer";
     // A proposal was for the machine that is no longer chosen.
@@ -1663,6 +1669,11 @@ function wireApproachMachine() {
     renderApproachProposal();
   });
   axis.addEventListener("change", () => {
+    state.approachProposal = null;
+    renderApproachProposal();
+  });
+  $("approach-boring-ratio")?.addEventListener("change", () => {
+    // A proposal judged against another overhang limit no longer applies.
     state.approachProposal = null;
     renderApproachProposal();
   });

@@ -18,7 +18,7 @@ uvicorn cad_costing_agent.main:app --reload
 # whatever it is pointed at.
 CAD_COSTING_DATABASE_URL=sqlite:///./scratch.db uvicorn cad_costing_agent.main:app --port 8710
 
-# Tests (3005 collected; measured without cadmodels/: 2997 pass, 8 skip; full run about 4-12 min)
+# Tests (3021 collected; measured without cadmodels/: 3013 pass, 8 skip; full run about 4-12 min)
 # cadquery-ocp must stay below 8 (pinned): 8.x drops names this code imports.
 # A git worktree has no cadmodels/ (git-ignored), so tests needing real models
 # skip there (8 skips instead of 1). Judge a branch by a run in the main tree.
@@ -560,6 +560,19 @@ the reason. Each reads the shape through the single STEP/IGES readers.
   some moved -> kept with `system_time_accepted` cleared (`stale_index_line_ids`); untouched
   -> kept as it was. A line the engineer rejected is their record and is never deleted. Keeping
   a superseded line charged its moves and its old setup's time a second time.
+- **A groove inside a bore is an `internal_groove`, never an enclosed void.** The hole
+  recognizer gives that subtype to a both-ends-closed bore whose annular floor a narrower coaxial
+  bore breaks through (`_groove_openings`, `bore_diameter_mm`); a void no bore opens into stays
+  `enclosed`. It is suggested for turning (`INTERNAL_GROOVE_RULE`, medium) only on a body of
+  revolution about its own axis (`rotational.on_axis`, never a second rotational test), and
+  declined otherwise; timed by `internal_groove_turning_v1` from the turning parameters, the
+  radial stock being the groove less the bore (exact, no allowance). **An internal turned feature
+  is reached by a boring bar and only so** (`_boring_bar`, rule `turned_boring_bar`): a ray on the
+  axis toward each end, a ray from every sampled point back to the axis, the bar bounded by the
+  narrowest coaxial bore on the way in less the insert's reach beyond it, the overhang from that
+  end face to the feature's far side. The L/D is the least a bar needs (no clearance assumed); it
+  is enforced only against `boring_bar_overhang_ratio`, the engineer's request field with no
+  default — absent, the reach is reported, not judged, and the proposal says so.
 - **K is the engineer's.** `/cad/sheet-metal`'s `k_factor` (0 < K <= 0.5) has no default;
   without it `flat_pattern` is null and `needs_input` is `["k_factor"]`. `features/sheet_metal.py`
   imports only `features.topology`; what sheet cannot make is handed in from `main.py`

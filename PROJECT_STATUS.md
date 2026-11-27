@@ -1,11 +1,15 @@
 # Project Status
 
-Last updated: 2026-11-27 (review fixes: re-applying no longer double-charges index lines, fewest index positions, turned grooves reached radially; 2026-11-19 index time per part; 2026-11-16 the 4-axis indexer and the setup-proposal fixes)
+Last updated: 2026-11-27 (internal grooves recognized, turned and reached by a modelled boring bar; earlier the same day the review fixes; 2026-11-19 index time per part; 2026-11-16 the 4-axis indexer and the setup-proposal fixes)
 
 `CHECKPOINT.md` is a point-in-time handoff written at the Step 30 pause and is not
 updated in place; this file is the step-by-step record.
 
 ## Current stage
+
+**A groove inside a bore is now recognized, suggested, timed and reached by a modelled boring
+bar.** Until now recognition read it as an enclosed void and the suggestions declined it, so it was
+in no plan and no cost. Details in *Internal grooves and a boring bar's reach* below.
 
 **Three defects found by a review of the setup-proposal work are fixed.** Applying a proposal
 again no longer charges an earlier index line and its setup a second time; an indexed setup's
@@ -997,6 +1001,64 @@ not SSO or OIDC and not production-grade**: no token expiry or rotation, no rate
 best-effort (non-transactional) audit write, no user-management UI (API only), and no
 simultaneous-request test of the approval sequence.
 
+### Internal grooves and a boring bar's reach (2026-11-27)
+
+Asked to model a boring bar's reach. Checking first what reaches the setup proposal showed the
+gap was earlier than the bar: on a Ø40 tube with a Ø20 through bore and a Ø26 × 6 groove inside
+it, recognition reported the groove as `hole (enclosed)` at low confidence — its walls look like
+two floors from inside it — and the suggestions declined it as "usually an internal void or a
+modelling artefact". The groove was in no plan and no cost. Four pieces, each with tests:
+
+- **Recognition.** A both-ends-closed bore with an annular floor that a narrower coaxial bore breaks
+  through — the counterbore's evidence, at both ends — is an `internal_groove`, high confidence,
+  with `bore_diameter_mm`; the narrower bores stay their own holes. A recess at the bottom of a
+  blind bore reads the same way; a void no bore opens into stays `enclosed`.
+- **Suggestion.** Turning (`internal_groove_to_turning`, medium, milling offered) when the body is
+  one of revolution about the groove's own axis (parallel *and* on the line, `rotational.on_axis`);
+  otherwise declined, naming the mill's way (circular interpolation with a slotting cutter through
+  the bore) and that nothing times or approaches it yet. Named "Turn internal groove Ø26 mm × 6 mm
+  wide in a Ø20 mm bore". It counts as machining cut into the solid in the route classifier.
+- **Time.** `internal_groove_turning_v1`: the turning model inside out — passes = ceil((groove −
+  bore) / 2 / depth of cut) across the width plus approach, at the turning feed and the cutting
+  speed at the groove's diameter. The stock is exact, so no allowance is assumed. It reuses the
+  turning parameters, as the boss reuses milling's, and says it can only under-state (a bar is
+  cut lighter than an external tool), that a plunge narrower than an insert is not told apart, and
+  that passing the bar in and out is the approach allowance only. Tube groove: 2 passes, 0.06 min
+  (hand calculation 0.0613).
+- **The bar's reach** (`turned_boring_bar`, the only rule for an internal turned feature). From each
+  end: one ray on the spindle axis must leave the part through the bore; a ray from every sampled
+  point of the feature back to the axis must meet nothing first; the bar can be at most the
+  narrowest coaxial bore on the way in less how far the insert must reach beyond it; its overhang
+  is from that end face to the feature's far side. The ratio is reported as the least L/D a bar
+  needs — a bound, since no running clearance is assumed — and enforced only against
+  `boring_bar_overhang_ratio`, the engineer's request field (0 < r ≤ 50, no default; a card input).
+  Without it the reach is reported, not judged, and the proposal's limitations say so. Exact
+  lengths come from vertices (`rays.vertex_points`), rays from the one ray caster. A groove switched
+  to milling has no approach, with the reason.
+
+Tube (groove at z 27..33 of 60): reachable from both ends, "at most a Ø17.0 mm bar (the Ø20.0 mm
+bore it passes, less the 3.0 mm its insert must reach beyond it) overhanging 33.0 mm: L/D at least
+1.94". Recess at the bottom of a blind bore: from the open end only, 50.0 mm, L/D at least 2.94; the
+closed end is refused, "material 3.000 mm along the axis". With 4 stated both are placed; with 1.5
+each is refused and left unplaced with that sentence. On a prismatic block the same groove is
+declined.
+
+Live, on a scratch database, the tube as a STEP file through the same calls the page makes: six
+suggestions, the groove's turned at medium, every one timed; costed at 10 off (Steel,
+`poc-default`) the operations come to 1,531.33, against 1,510.83 with the groove's line removed —
+before this change that 20.50 was not in any estimate. Proposed: in the +Z chucking; with 1.5
+stated, unplaced with the overhang reason. In the browser the card's new *Longest boring-bar
+overhang* input clears a proposal made under another value, and at 1.5 the groove is listed as not
+placed with the reason; no page errors.
+
+Not done: internal grooves on parts that do not turn about them (declined, not milled), a
+bar's running clearance, the insert's width (plunge against traverse), tapers on the bar's way in
+(only cylinders are measured), and boring a plain bore on the lathe — a coaxial hole is still
+drilled on the mill unless the engineer switches it, when the bar's reach applies to it too.
+
+Sixteen new tests (`tests/test_internal_grooves.py`); four fixtures added to
+`tests/approach_fixtures.py`. Full suite: **3013 passed, 8 skipped**.
+
 ### Review fixes to the setup proposal (2026-11-27)
 
 A code review of the six setup-proposal commits (`95a4deb..0f6c17d`) — one pass by the assistant,
@@ -1049,8 +1111,9 @@ the indexer takes 2 positions (`fewest`). The cage still takes 36 positions: eac
 one reachable radial direction and the two walls of a window differ by about 3°, so 36 is the
 fewest for the directions found — merging near-identical directions is still not done.
 
-Not changed: an internal groove (a radial ray meets the bore wall) stays unplaced with that
-reason — a boring bar's reach is not modelled.
+Not changed then: internal grooves. *(Corrected the same day: the first version of this note
+said an internal groove "stays unplaced". It did not reach a plan at all — see *Internal grooves
+and a boring bar's reach*.)*
 
 In the browser, the proposal card names the index position each operation is cut at (driven on
 the test ring: "cut by the tool's flank at (-0.866025, -0.5, 0)", no page errors), and after an
@@ -2974,7 +3037,8 @@ a fault of the comparison. It is the kind of gap this feature exists to expose.
 
 ## What has NOT been done (explicitly out of scope so far)
 
-- Setup proposals for 5-axis or continuous 4-axis machines, merging near-identical index positions, internal grooves reached by a boring bar, a feature cut across two setups (a lug end wrapping past a half turn), tool-body or holder collision, and a hole drilled from the tailstock in a lathe chucking — the proposal leaves those operations where they are and says why
+- Setup proposals for 5-axis or continuous 4-axis machines, merging near-identical index positions, a feature cut across two setups
+- Internal grooves on parts that do not turn about them (declined with the reason), a boring bar's running clearance and insert width, and boring a plain bore on the lathe by default (a lug end wrapping past a half turn), tool-body or holder collision, and a hole drilled from the tailstock in a lathe chucking — the proposal leaves those operations where they are and says why
 - Editing or deleting an existing rate set version — deliberately impossible; publish a new version instead
 - CAD file parsing for formats other than STL, STEP and IGES. **Native Creo `.prt`/`.asm`/`.drw` are recognized and refused with an explanation, not supported**: the formats are proprietary, the installed OpenCASCADE has no reader for them, and no reliable open-source parser exists. Parasolid, ACIS, JT and NX native are in the same position
 - Drawing information of any kind. No views, dimensions, tolerances or PMI are read from any format, STEP included

@@ -5519,6 +5519,7 @@ def _setup_proposal_for(
     machine: str = setup_proposal.MACHINE,
     rotary_axis: str | None = None,
     session: Session | None = None,
+    boring_bar_overhang_ratio: float | None = None,
 ) -> setup_proposal.SetupProposal:
     if machine not in setup_proposal.MILLING_MACHINES:
         raise HTTPException(
@@ -5563,19 +5564,31 @@ def _setup_proposal_for(
     turned = setup_proposal.turned_feature_ids(plan)
     try:
         if machine != setup_proposal.INDEXER:
-            approaches = approach_directions(shape, features, turned=turned)
-            return setup_proposal.propose_setups(plan, approaches, component_id=component_id or None)
+            approaches = approach_directions(
+                shape, features, turned=turned, boring_bar_overhang_ratio=boring_bar_overhang_ratio
+            )
+            return setup_proposal.propose_setups(
+                plan,
+                approaches,
+                component_id=component_id or None,
+                boring_bar_overhang_ratio=boring_bar_overhang_ratio,
+            )
         axes = [rotary_axis] if rotary_axis else list(setup_proposal.ROTARY_AXES)
         proposals = {
             axis: setup_proposal.propose_setups(
                 plan,
                 approach_directions(
-                    shape, features, turned=turned, rotary_axis=setup_proposal.ROTARY_AXES[axis]
+                    shape,
+                    features,
+                    turned=turned,
+                    rotary_axis=setup_proposal.ROTARY_AXES[axis],
+                    boring_bar_overhang_ratio=boring_bar_overhang_ratio,
                 ),
                 component_id=component_id or None,
                 machine=machine,
                 rotary_axis=axis,
                 index_time=_index_timer(session, plan) if session is not None else None,
+                boring_bar_overhang_ratio=boring_bar_overhang_ratio,
             )
             for axis in axes
         }
@@ -5613,6 +5626,16 @@ async def cad_setups_propose(
             "most operations is used, and the proposal says so."
         ),
     ),
+    boring_bar_overhang_ratio: float | None = Form(
+        None,
+        gt=0,
+        le=50,
+        description=(
+            "The shop's longest boring-bar overhang, as length over bar diameter (e.g. 4 for a "
+            "steel bar). An internal turned feature needing more is refused. No default: absent, "
+            "each one's reach is reported, not judged."
+        ),
+    ),
     session: Session = Depends(get_session),
 ) -> setup_proposal.SetupProposal:
     """Propose setups from the directions a tool must approach each feature from.
@@ -5632,7 +5655,14 @@ async def cad_setups_propose(
     data = await file.read()
     plan = _plan_from_form(manufacturing_plan)
     return _setup_proposal_for(
-        data, file.filename or "", plan, component_id, machine, rotary_axis, session
+        data,
+        file.filename or "",
+        plan,
+        component_id,
+        machine,
+        rotary_axis,
+        session,
+        boring_bar_overhang_ratio,
     )
 
 
@@ -5643,6 +5673,7 @@ async def cad_setups_apply_proposal(
     component_id: str | None = Form(None),
     machine: str = Form("3_axis_mill"),
     rotary_axis: str | None = Form(None),
+    boring_bar_overhang_ratio: float | None = Form(None, gt=0, le=50),
     session: Session = Depends(get_session),
 ) -> setup_proposal.AppliedProposal:
     """Apply the approach-direction proposal to this plan, because a person asked.
@@ -5656,7 +5687,14 @@ async def cad_setups_apply_proposal(
     data = await file.read()
     plan = _plan_from_form(manufacturing_plan)
     proposal = _setup_proposal_for(
-        data, file.filename or "", plan, component_id, machine, rotary_axis, session
+        data,
+        file.filename or "",
+        plan,
+        component_id,
+        machine,
+        rotary_axis,
+        session,
+        boring_bar_overhang_ratio,
     )
     try:
         return setup_proposal.apply_setup_proposal(plan, proposal)

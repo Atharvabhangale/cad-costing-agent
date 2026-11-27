@@ -61,6 +61,19 @@ def _distance_to_line(point, origin, direction) -> float:
     return math.sqrt(px * px + py * py + pz * pz)
 
 
+def on_axis(feature: Feature, form: RotationalForm) -> bool:
+    """Whether a feature's axis is the form's turning axis: parallel, and on the same line.
+
+    Not a second rotational test — it only asks whether one feature lies on the
+    axis `rotational_form` found, within the same offset tolerance.
+    """
+    if form.axis is None or form.axis_origin is None or feature.axis is None or feature.location is None:
+        return False
+    return parallel(feature.axis, form.axis) and (
+        _distance_to_line(feature.location, form.axis_origin, form.axis) <= AXIS_OFFSET_TOLERANCE_MM
+    )
+
+
 def _ids(features) -> str:
     return ", ".join(feature.feature_id for feature in features)
 
@@ -153,4 +166,4 @@ def rotational_form_by_solid(features: list[Feature]) -> dict[int, RotationalFor
     return {index: rotational_form(group) for index, group in sorted(by_solid.items())}
 
 
-__all__ = ["RotationalForm", "parallel", "rotational_form", "rotational_form_by_solid"]
+__all__ = ["RotationalForm", "on_axis", "parallel", "rotational_form", "rotational_form_by_solid"]

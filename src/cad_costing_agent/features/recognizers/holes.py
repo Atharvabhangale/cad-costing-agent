@@ -22,7 +22,19 @@ The rule
 4. Both ends open is a **through** hole. Exactly one closed is a **blind** hole
    and its depth is the bore length. Both closed is an enclosed internal void,
    which is reported at low confidence because it is far more often a modelling
-   artefact than a real feature.
+   artefact than a real feature — unless it is an internal groove (below).
+
+Internal grooves
+----------------
+A groove cut inside a bore is a wider internal cylinder whose two "floors" are
+the groove's walls: annuli whose inner circles are where the narrower bore
+breaks through them. Read end by end it looks enclosed, but it is open — into
+the bore. So a both-ends-closed bore with at least one annular floor whose
+inner circle is shared by a narrower coaxial bore is an **internal groove**
+(subtype `internal_groove`), with that bore's diameter recorded as
+`bore_diameter_mm`. A recess at the bottom of a blind bore (one annulus into
+the bore, one full floor) is read the same way. A void with no such opening
+stays enclosed. The narrower bore stays its own hole: nothing is merged.
 
 Counterbores and countersinks
 -----------------------------
@@ -101,7 +113,9 @@ class HoleRecognizer:
         for index, (group, ends) in enumerate(analysed):
             if index in merged_away:
                 continue
-            features.append(self._hole_feature(context, group, ends))
+            features.append(
+                self._hole_feature(context, group, ends, self._groove_openings(analysed, index))
+            )
 
         return features
 
@@ -253,6 +267,28 @@ class HoleRecognizer:
             evidence=evidence,
         )
 
+    # -- internal grooves ---------------------------------------------------
+
+    def _groove_openings(self, analysed, index):
+        """(closed end, narrower bore) for each annular floor a coaxial bore breaks through."""
+        group, ends = analysed[index]
+        found = []
+        for end in ends:
+            cap = end.cap_face
+            if end.state != END_CLOSED or cap is None or not cap.inner_edge_indices:
+                continue
+            for other_index, (other, _) in enumerate(analysed):
+                if other_index == index or other.solid_index != group.solid_index:
+                    continue
+                if not other.is_coaxial_with(group):
+                    continue
+                if other.radius >= group.radius - LINEAR_TOLERANCE_MM:
+                    continue
+                if any(edge_index in cap.inner_edge_indices for edge_index in other.edge_indices):
+                    found.append((end, other))
+                    break
+        return found
+
     # -- plain holes --------------------------------------------------------
 
     def _classify(self, ends: tuple[_End, _End]):
@@ -272,8 +308,25 @@ class HoleRecognizer:
                 return group.point_at(end.parameter)
         return group.start_point
 
-    def _hole_feature(self, context: RecognitionContext, group: CylinderGroup, ends):
+    def _hole_feature(self, context: RecognitionContext, group: CylinderGroup, ends, openings=()):
         classification, confidence, evidence = self._classify(ends)
+        detection_method = "complete_internal_cylinder_classified_by_end_conditions"
+        bore_diameter = None
+        if classification == "enclosed" and openings:
+            # Its floors are the walls of a groove the narrower bore runs through.
+            classification = "internal_groove"
+            confidence = Confidence.HIGH
+            detection_method = "complete_internal_cylinder_opening_into_a_narrower_coaxial_bore"
+            bore_diameter = min(other.diameter for _, other in openings)
+            evidence = [
+                *evidence,
+                *(
+                    f"face {end.cap_face.index}'s inner circle is the opening of the coaxial "
+                    f"Ø{other.diameter:.3f} mm bore (face(s) {other.face_indices}), so this "
+                    "wider bore opens into it: an internal groove, not a closed void"
+                    for end, other in openings
+                ),
+            ]
         evidence = [
             f"face(s) {group.face_indices} sweep {math.degrees(group.total_sweep):.1f}° about a "
             f"common axis at radius {group.radius:.3f} mm, so they form one complete bore",
@@ -285,6 +338,8 @@ class HoleRecognizer:
             "diameter_mm": round(group.diameter, 6),
             "depth_mm": round(group.length, 6),
         }
+        if bore_diameter is not None:
+            dimensions["bore_diameter_mm"] = round(bore_diameter, 6)
         subtype = classification
         faces = list(group.face_indices)
 
@@ -328,6 +383,6 @@ class HoleRecognizer:
             source_faces=sorted(set(faces)),
             source_edges=sorted(set(group.edge_indices)),
             confidence=confidence,
-            detection_method="complete_internal_cylinder_classified_by_end_conditions",
+            detection_method=detection_method,
             evidence=evidence,
         )

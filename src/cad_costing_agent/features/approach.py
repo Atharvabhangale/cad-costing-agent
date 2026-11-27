@@ -52,8 +52,19 @@ above. Every candidate is read from the B-Rep, never assumed:
   checked **radially** instead: from each sampled point a ray square to the
   spindle, straight out from its axis, the way a grooving or parting tool
   plunges. If every one leaves the part, the feature is offered to both
-  chuckings (either presents it to a radial tool); an internal groove's rays
-  meet the bore wall, and it stays unplaced with that reason.
+  chuckings (either presents it to a radial tool).
+- **an internal turned feature** (a hole, or an internal cylinder — an internal
+  groove above all) — reached by a **boring bar** from an end of the part, and
+  only that way. From each end: the bore must be open from the feature to
+  that end along the spindle axis (one ray on the axis); every sampled point
+  of the feature must see the axis (a ray back to it meets nothing first); and
+  the bar must fit: the narrowest bore it passes, less how far its insert must
+  reach out beyond that bore to the feature, bounds its diameter, and the
+  distance from that end face to the feature's far side is its overhang. Their
+  ratio is reported as the least L/D a bar needs — a bound, since no running
+  clearance is assumed — and the end is refused when it exceeds the longest
+  overhang ratio the engineer stated. With none stated, the path and the view
+  are checked and the reach is reported, not judged.
 
 Features with no approach rule are reported with the reason rather than
 guessed at: a hole whose ends the recognizer could not classify, an enclosed
@@ -97,7 +108,13 @@ import math
 from pydantic import BaseModel, Field
 
 from cad_costing_agent.features.model import Feature, FeatureType, Point3D
-from cad_costing_agent.features.rays import FACE_GRID, FINE_FACE_GRID, RAY_START_MM, ShapeRays
+from cad_costing_agent.features.rays import (
+    FACE_GRID,
+    FINE_FACE_GRID,
+    RAY_START_MM,
+    ShapeRays,
+    vertex_points,
+)
 
 # A hundredth of a millimetre: how far a ray's origin is lifted off the surface
 # it starts from, so the surface itself is not reported as the first thing hit.
@@ -134,8 +151,8 @@ LIMITATIONS = (
     "A ray is not a tool: straight rays from the feature are checked, not the cutter, holder or "
     "spindle, so a holder or shank wider than the feature can still collide where every ray is "
     "clear.",
-    "Tool length and reach are not checked: a deep feature reachable along a clear line may still "
-    "need a tool longer than any the shop has.",
+    "Tool length and reach are not checked, except a boring bar's inside a bore: a deep feature "
+    "reachable along a clear line may still need a tool longer than any the shop has.",
     "Undercuts are not detected: a straight ray can pass where a cutter of any real width cannot.",
     "The fixture is not modelled: whatever holds the part may itself block a direction reported "
     "clear here.",
@@ -410,6 +427,14 @@ def _hole(model: _Shape, feature: Feature) -> FeatureApproach:
     base = subtype[: -len("_countersunk")] if countersunk else subtype
     diameter = feature.dimensions.get("diameter_mm")
 
+    if base == "internal_groove":
+        return _no_approach(
+            feature,
+            "internal_groove_milling_no_approach",
+            "a groove inside a bore is cut on a mill by circular interpolation with a slotting "
+            "cutter through the bore, and no milling approach rule covers that; turned, a boring "
+            "bar reaches it through the bore",
+        )
     if base in ("ambiguous", "enclosed") or not base:
         return _no_approach(
             feature,
@@ -762,14 +787,187 @@ def _radial_candidates(
     return candidates
 
 
+def _internal(feature: Feature) -> bool:
+    """A hole, or an internal cylinder: turned work a tool reaches only from inside a bore."""
+    return feature.feature_type is FeatureType.HOLE or (
+        feature.feature_type is FeatureType.CYLINDER and feature.subtype == "bore"
+    )
+
+
+def _boring_bar(
+    model: _Shape, feature: Feature, body, overhang_ratio: float | None
+) -> FeatureApproach:
+    """Whether a boring bar reaches an internal turned feature from each end of the part.
+
+    See the module docstring for the rule. Lengths are read from exact vertices
+    (the feature's span and outermost radius; the part's ends along the axis),
+    rays from the one ray caster.
+    """
+    cylinders = [
+        (i, model.describe(i)) for i in feature.source_faces if model.describe(i)["type"] == "cylinder"
+    ]
+    if not cylinders:
+        return _no_approach(
+            feature, "boring_bar_without_cylinder", "no cylindrical face of this feature was found on the B-Rep"
+        )
+    reference = max(cylinders, key=lambda item: item[1]["radius"])[1]
+    centre, axis = reference["location"], _unit(reference["axis"])
+    origins, _ = _face_origins(model, feature.source_faces)
+    if not origins:
+        return _no_approach(feature, "boring_bar_without_samples", "no point on this feature could be sampled")
+
+    def along(point) -> float:
+        return _dot(_add(point, centre, -1.0), axis)
+
+    def off_axis(point) -> tuple:
+        offset = _add(point, centre, -1.0)
+        return _add(offset, axis, -_dot(offset, axis))
+
+    # Can every part of the feature see the spindle axis — the bar's side of it?
+    hidden = 0
+    unevaluated = 0
+    nearest: float | None = None
+    for origin in origins:
+        radial = off_axis(origin)
+        distance = math.sqrt(_dot(radial, radial))
+        if distance < 1e-9:
+            continue
+        evaluated, hit = model.first_hit(origin, _unit((-radial[0], -radial[1], -radial[2])))
+        if not evaluated:
+            unevaluated += 1
+        elif hit is not None and hit < distance - 1e-6:
+            hidden += 1
+            nearest = hit if nearest is None else min(nearest, hit)
+
+    corners = [p for i in feature.source_faces for p in model.face_vertex_points(i)] or origins
+    feature_low = min(along(p) for p in corners)
+    feature_high = max(along(p) for p in corners)
+    feature_reach = max(math.sqrt(_dot(off_axis(p), off_axis(p))) for p in corners)
+    body_positions = [along(p) for p in vertex_points(body)]
+    middle = _add(centre, axis, (feature_low + feature_high) / 2.0)
+
+    own = {i for i, _ in cylinders}
+    candidates: list[ApproachCandidate] = []
+    for sense in (1.0, -1.0):
+        direction = (axis[0] * sense, axis[1] * sense, axis[2] * sense)
+        key = direction_key(direction)
+        label = direction_label(key)
+        evaluated, wall = model.first_hit(middle, direction)
+        open_path = evaluated and wall is None
+        if sense > 0:
+            end = max(body_positions) if body_positions else feature_high
+            path = (feature_high, end)
+            overhang = end - feature_low
+        else:
+            end = min(body_positions) if body_positions else feature_low
+            path = (end, feature_low)
+            overhang = feature_high - end
+
+        # The narrowest bore the bar passes on its way in: every internal
+        # cylinder coaxial with the feature and overlapping that path, and the
+        # feature's own bore.
+        radii = [info["radius"] for _, info in cylinders]
+        for index in model.material_face_indices():
+            if index in own:
+                continue
+            info = model.describe(index)
+            if info["type"] != "cylinder" or abs(abs(_dot(_unit(info["axis"]), axis)) - 1.0) > 1e-6:
+                continue
+            if math.sqrt(_dot(off_axis(info["location"]), off_axis(info["location"]))) > 1e-3:
+                continue
+            v_min, v_max = info["v"]
+            ends = [along(_add(info["location"], _unit(info["axis"]), v)) for v in (v_min, v_max)]
+            if max(ends) <= path[0] + 1e-6 or min(ends) >= path[1] - 1e-6:
+                continue
+            sample = model.samples(index)
+            if not sample or _dot(sample[0][1], off_axis(sample[0][0])) >= 0:
+                continue  # material inside it: a shaft, not a bore
+            radii.append(info["radius"])
+        bore = min(radii)
+        reach = max(0.0, feature_reach - bore)
+        bar = 2.0 * bore - reach
+        ratio = overhang / bar if bar > 0 else None
+
+        problems = []
+        if not evaluated:
+            problems.append("the ray along the axis could not be evaluated")
+        elif wall is not None:
+            problems.append(f"the bore is closed toward this end: material {wall:.3f} mm along the axis")
+        if hidden:
+            problems.append(
+                f"{hidden} of {len(origins)} point(s) on the feature cannot see the spindle axis, "
+                f"the nearest material {nearest:.3f} mm away"
+            )
+        if unevaluated:
+            problems.append(f"{unevaluated} ray(s) could not be evaluated, so are counted as blocked")
+        if bar <= 0:
+            problems.append(
+                f"the feature lies {reach:.3f} mm beyond a Ø{2 * bore:.3f} mm bore — deeper than "
+                "the bore is wide, so no bar fits"
+            )
+        elif overhang_ratio is not None and ratio > overhang_ratio + 1e-9:
+            problems.append(
+                f"the bar would overhang {overhang:.1f} mm at most Ø{bar:.1f} mm: L/D at least "
+                f"{ratio:.2f}, beyond the stated longest {overhang_ratio:g}"
+            )
+        sizing = (
+            f"at most a Ø{bar:.1f} mm bar (the Ø{2 * bore:.1f} mm bore it passes, less the "
+            f"{reach:.1f} mm its insert must reach beyond it) overhanging {overhang:.1f} mm: L/D at "
+            f"least {ratio:.2f}"
+            if bar > 0
+            else ""
+        )
+        if problems:
+            reason = f"not reachable by a boring bar from {label}: " + "; ".join(problems)
+        else:
+            judged = (
+                f", within the stated longest {overhang_ratio:g}"
+                if overhang_ratio is not None
+                else " — no longest bar overhang was stated, so the reach itself is not judged"
+            )
+            reason = (
+                f"reachable by a boring bar from {label}: the bore is open to that end along the "
+                f"axis and all {len(origins)} point(s) see the axis; {sizing}{judged}"
+            )
+        candidates.append(
+            ApproachCandidate(
+                direction=Point3D.of(*direction),
+                direction_key=key,
+                direction_label=label,
+                kind=LATHE,
+                basis=(
+                    f"boring bar from the {label} end: it enters along the spindle axis through "
+                    "the bore and its insert reaches out to the feature"
+                    + (f"; {sizing}" if sizing else "")
+                ),
+                origin=Point3D.of(*middle),
+                rays_cast=len(origins) + 1,
+                rays_blocked=hidden + unevaluated + (0 if open_path else 1),
+                nearest_hit_mm=None if nearest is None else round(nearest, 6),
+                reachable=not problems,
+                reason=reason,
+            )
+        )
+    return _finish(feature, "turned_boring_bar", candidates)
+
+
 def _turned(
-    model: _Shape, feature: Feature, spindle: tuple[tuple, tuple] | None = None
+    model: _Shape,
+    feature: Feature,
+    spindle: tuple[tuple, tuple] | None = None,
+    *,
+    body=None,
+    overhang_ratio: float | None = None,
 ) -> FeatureApproach:
     """A turned feature: which end of the part must face the tool, away from the chuck.
 
-    When no end reaches it along the axis, it is checked radially instead
-    (`_radial_candidates`), the way a grooving tool reaches a groove.
+    An internal feature is reached by a boring bar through the bore
+    (`_boring_bar`) and only so. Otherwise, when no end reaches it along the
+    axis, it is checked radially (`_radial_candidates`), the way a grooving tool
+    reaches an external groove.
     """
+    if _internal(feature):
+        return _boring_bar(model, feature, body if body is not None else model.shape, overhang_ratio)
     axial = _turned_axially(model, feature)
     if axial.status != UNREACHABLE:
         return axial
@@ -976,6 +1174,7 @@ def approach_directions(
     *,
     turned: frozenset[str] | set[str] = frozenset(),
     rotary_axis: tuple[float, float, float] | None = None,
+    boring_bar_overhang_ratio: float | None = None,
 ) -> list[FeatureApproach]:
     """Candidate approach directions and the access check, for each feature given.
 
@@ -985,6 +1184,8 @@ def approach_directions(
     those get the lathe rule, every other feature a milling or drilling rule.
     `rotary_axis`, for a 4-axis indexer, adds each planar face's side-milling
     directions square to that axis; without it the answer is the 3-axis one.
+    `boring_bar_overhang_ratio` is the engineer's longest boring-bar overhang
+    (length over bar diameter); without it a bar's reach is reported, not judged.
     """
     if any(feature.source_type != "brep" for feature in features):
         raise ApproachUnavailable(
@@ -1018,7 +1219,13 @@ def approach_directions(
     for feature in features:
         model = model_for(feature)
         if feature.feature_id in turned:
-            found = _turned(model, feature, spindles.get(feature.solid_index))
+            found = _turned(
+                model,
+                feature,
+                spindles.get(feature.solid_index),
+                body=solids[feature.solid_index] if several and 0 <= feature.solid_index < len(solids) else shape,
+                overhang_ratio=boring_bar_overhang_ratio,
+            )
         elif feature.feature_type is FeatureType.CYLINDER:
             found = _boss(model, feature)
         else:

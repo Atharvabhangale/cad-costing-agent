@@ -201,6 +201,17 @@ class ShapeRays:
             normal = (-normal[0], -normal[1], -normal[2])
         return u1 - u0, _unit(normal)
 
+    def material_face_indices(self) -> list[int]:
+        """The faces rays can meet: the obstacle's when one was given, else every face."""
+        if self._obstacle_faces is not None:
+            return sorted(i for i in self._obstacle_faces if i > 0)
+        return list(range(1, self.faces.Extent() + 1))
+
+    def face_vertex_points(self, index: int) -> list[tuple]:
+        """The vertices of one face, as points: exact ends of its edges, not samples."""
+        face = self.face(index)
+        return [] if face is None else vertex_points(face)
+
     def planar_neighbour_normals(self, face_indices: list[int]) -> list[tuple[int, tuple]]:
         """(face index, outward normal) of each plane sharing an edge with these faces."""
         from OCP.TopAbs import TopAbs_ShapeEnum
@@ -321,4 +332,21 @@ class ShapeRays:
         return self._box_cache
 
 
-__all__ = ["BOX_MARGIN_MM", "FACE_GRID", "FINE_FACE_GRID", "RAY_START_MM", "ShapeRays"]
+def vertex_points(shape) -> list[tuple]:
+    """Every vertex of a shape, as a point. A circular edge's seam vertex lies on it, so the
+    extremes of a turned part along its axis are among these."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_ShapeEnum
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    points = []
+    explorer = TopExp_Explorer(shape, TopAbs_ShapeEnum.TopAbs_VERTEX)
+    while explorer.More():
+        point = BRep_Tool.Pnt_s(TopoDS.Vertex_s(explorer.Current()))
+        points.append((point.X(), point.Y(), point.Z()))
+        explorer.Next()
+    return points
+
+
+__all__ = ["BOX_MARGIN_MM", "FACE_GRID", "FINE_FACE_GRID", "RAY_START_MM", "ShapeRays", "vertex_points"]

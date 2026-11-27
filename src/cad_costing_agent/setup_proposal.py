@@ -257,6 +257,13 @@ class SetupProposal(BaseModel):
     rotary_axis_basis: str | None = Field(
         default=None, description="Why that axis: the engineer's, or which candidate placed the most operations."
     )
+    boring_bar_overhang_ratio: float | None = Field(
+        default=None,
+        description=(
+            "The engineer's longest boring-bar overhang, as length over bar diameter. Internal "
+            "turned features needing more are refused; with none, their reach is reported only."
+        ),
+    )
     algorithm_note: str = ALGORITHM_NOTE
     cover_method: str = Field(
         default="fewest",
@@ -496,6 +503,7 @@ def propose_setups(
     machine: str = MACHINE,
     rotary_axis: str | None = None,
     index_time: Callable[..., OperationTimeEstimate] | None = None,
+    boring_bar_overhang_ratio: float | None = None,
 ) -> SetupProposal:
     """Group the plan's operations by the directions their features are reachable from.
 
@@ -741,11 +749,23 @@ def propose_setups(
     limitations = list(LIMITATIONS)
     if any(approach.solid_index is not None for approach in approaches):
         limitations.append(BODY_NOTE)
+    if any(approach.rule == "turned_boring_bar" for approach in approaches):
+        limitations.append(
+            "Internal turned features are reached by a boring bar through the bore. The L/D shown "
+            "is the least a bar needs — no running clearance is assumed — and "
+            + (
+                f"an end needing more than the stated {boring_bar_overhang_ratio:g} is refused."
+                if boring_bar_overhang_ratio is not None
+                else "no longest bar overhang was stated, so each one's reach is reported, not "
+                "judged: state the shop's longest L/D to check it."
+            )
+        )
     return SetupProposal(
         component_id=component_id,
         machine=machine,
         machine_note=INDEXER_NOTE.format(axis=rotary_axis) if machine == INDEXER else MACHINE_NOTE,
         rotary_axis=rotary_axis,
+        boring_bar_overhang_ratio=boring_bar_overhang_ratio,
         limitations=limitations,
         confidence=confidence,
         confidence_reason=reason,

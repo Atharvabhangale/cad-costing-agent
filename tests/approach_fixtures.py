@@ -194,3 +194,39 @@ def shaft_with_groove() -> bytes:
     shaft = _cylinder(15.0, 60.0, (0.0, 0.0, 0.0))
     ring = _cut(_cylinder(20.0, 6.0, (0.0, 0.0, 27.0)), _cylinder(12.0, 6.0, (0.0, 0.0, 27.0)))
     return to_step(_cut(shaft, ring))
+
+
+# A Ø40 x 60 tube with a Ø20 through bore and, at z 27..33, a Ø26 groove inside
+# the bore. Expected: the groove is an internal groove, not an enclosed void —
+# its walls are annuli the Ø20 bore breaks through — turned by a boring bar from
+# either end: at most a Ø17 bar (Ø20 bore less the 3 mm the insert reaches
+# beyond it) overhanging 33 mm, so L/D at least 33 / 17.
+def tube_with_internal_groove() -> bytes:
+    tube = _cut(_cylinder(20.0, 60.0, (0.0, 0.0, 0.0)), _cylinder(10.0, 80.0, (0.0, 0.0, -10.0)))
+    groove = _cut(_cylinder(13.0, 6.0, (0.0, 0.0, 27.0)), _cylinder(5.0, 6.0, (0.0, 0.0, 27.0)))
+    return to_step(_cut(tube, groove))
+
+
+# The same Ø40 x 60 body with a Ø20 bore from the top down to z = 10 and a Ø26
+# recess, 6 mm long, at its bottom. Expected: an internal groove opening into
+# the bore at one end only; a bar reaches it from the top alone, overhanging
+# 50 mm (L/D at least 50 / 17); the bottom is closed 3 mm from its middle.
+def blind_bore_with_bottom_recess() -> bytes:
+    body = _cut(_cylinder(20.0, 60.0, (0.0, 0.0, 0.0)), _cylinder(10.0, 50.0, (0.0, 0.0, 10.0)))
+    return to_step(_cut(body, _cylinder(13.0, 6.0, (0.0, 0.0, 10.0))))
+
+
+# A 60 x 40 x 40 block with a Ø20 through bore along Z and a Ø26 groove inside
+# it at z 17..23. Expected: an internal groove, but the block does not turn
+# about the bore, so no lathe operation is suggested — it is declined with the
+# mill's way of cutting it named.
+def block_with_internal_groove() -> bytes:
+    block = _cut(_box(60.0, 40.0, 40.0), _cylinder(10.0, 80.0, (30.0, 20.0, -10.0)))
+    groove = _cut(_cylinder(13.0, 6.0, (30.0, 20.0, 17.0)), _cylinder(5.0, 6.0, (30.0, 20.0, 17.0)))
+    return to_step(_cut(block, groove))
+
+
+# A 40 mm cube with a Ø16 x 10 cylindrical void sealed inside it. Expected: an
+# enclosed hole — no bore opens into it — declined as before.
+def block_with_sealed_void() -> bytes:
+    return to_step(_cut(_box(40.0, 40.0, 40.0), _cylinder(8.0, 10.0, (20.0, 20.0, 15.0))))

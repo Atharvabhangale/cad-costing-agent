@@ -288,7 +288,7 @@ VOLUME_CONSISTENCY_TOLERANCE = 0.10
 # Features that are cut into a solid and that cutting and bending sheet cannot
 # produce. They are strong machining evidence and rule a sheet route out.
 _STRONG_MACHINING_TYPES = {"pocket", "slot"}
-_STRONG_MACHINING_HOLES = {"blind", "counterbore", "blind_countersunk"}
+_STRONG_MACHINING_HOLES = {"blind", "counterbore", "blind_countersunk", "internal_groove"}
 _EXCLUDES_SHEET_CYLINDERS = {"shaft", "bore"}
 
 _CONFIDENCE_RANK = {Confidence.LOW: 0, Confidence.MEDIUM: 1, Confidence.HIGH: 2}
